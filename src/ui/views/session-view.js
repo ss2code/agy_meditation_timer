@@ -1,352 +1,104 @@
-// session-view.js — Session detail: bio insights summary + bio-signal charts
-
+// A basic record and optional reflection, with measured evidence behind a disclosure.
 import { formatDuration, getSessionReferenceDate } from '../../utils/date-helpers.js';
 import { escapeHtml } from '../../utils/escape-html.js';
 import { navigateTo } from '../router.js';
-import {
-    createChart,
-    annotatedLineChartConfig,
-} from '../components/chart-panel.js';
-import {
-    analyzeSession,
-} from '../../bio/bio-math-engine.js';
-import * as healthConnect from '../../bio/health-connect-service.js';
-import {
-    buildSessionSummary,
-    formatHeartRateDelta,
-} from '../session-language.js';
-
-let _storage = null;
-const _activeCharts = [];
-
-export function shouldShowWatchEvidenceCharts(session, telemetry) {
-    return session?.telemetrySource === 'health_connect'
-        && Array.isArray(telemetry?.hr)
-        && telemetry.hr.length > 0;
+import { createChart, annotatedLineChartConfig } from '../components/chart-panel.js';
+import { analyzeSession, normalizeTelemetry } from '../../bio/bio-math-engine.js';
+import { refreshSessionTelemetry } from '../../bio/telemetry-acquisition.js';
+import { updateStoredSession } from '../../storage/session-updates.js';
+import { computeHeartRateDelta, formatHeartRateDelta } from '../session-language.js';
+let _storage=null, renderGeneration=0;
+const _activeCharts=[];
+export function shouldShowWatchEvidenceCharts(session,telemetry) {
+    return session?.telemetrySource==='health_connect' && Array.isArray(telemetry?.hr) && telemetry.hr.length>0;
 }
-
-export function mountSessionView(storage) {
-    _storage = storage;
-}
-
+export function mountSessionView(storage) { _storage=storage; }
 export async function renderSessionView(params) {
-    const sessionId = params[0];
-    const container = document.getElementById('view-session');
+    const generation=++renderGeneration;
+    const id=params[0],container=document.getElementById('view-session');
     if (!container || !_storage) return;
-
-    // Destroy charts from any previous render
-    _activeCharts.forEach((c) => c.destroy());
-    _activeCharts.length = 0;
-
-    const session = await _storage.getSession(sessionId);
-    if (!session) {
-        container.innerHTML = '<p class="empty-state">Session not found.</p>';
-        return;
-    }
-
-    const date = getSessionReferenceDate(session);
-    const dateStr = date.toLocaleDateString([], {
-        weekday: 'short', month: 'short', day: 'numeric', year: 'numeric',
-    });
-    const timeStr = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-    // Fetch telemetry; re-derive insights if not cached
-    let telemetry = null;
-    let insights = session.insights;
-    if (session.hasTelemetry) {
-        const raw = await _storage.getTelemetry(sessionId);
-        if (raw && !Array.isArray(raw) && Array.isArray(raw.hr)) {
-            telemetry = raw;
-            if (!insights) insights = analyzeSession(telemetry);
+    _activeCharts.splice(0).forEach(c=>c.destroy());
+    const session=await _storage.getSession(id);
+    if (generation!==renderGeneration) return;
+    if (!session) {container.innerHTML='<div class="container container--full"><p class="empty-state">Session not found.</p></div>';return;}
+    let telemetry=null,insights=null;
+    if (session.telemetrySource==='health_connect' && session.hasTelemetry) {
+        const raw=await _storage.getTelemetry(id);
+        if (raw && !Array.isArray(raw)) {
+            telemetry=normalizeTelemetry({...raw,source:'health_connect',hrvMetric:'rmssd'},session);
+            insights=analyzeSession(telemetry,session);
         }
     }
-
-    const showEvidenceCharts = shouldShowWatchEvidenceCharts(session, telemetry);
-
-    container.innerHTML = `
-        <div class="view-header">
-            <button class="back-btn" id="sessionBackBtn">← Back</button>
-            <h2 class="view-title">Session</h2>
-        </div>
-
-        <div class="session-meta">
-            <div class="session-date">${dateStr} · ${timeStr}</div>
-            <div class="session-duration">${formatDuration(session.duration)}</div>
-        </div>
-
-        ${_insightsCard(insights, session, telemetry)}
-
-        ${telemetry ? _evidencePanel(telemetry, insights, session, showEvidenceCharts) : ''}
-    `;
-
-    document.getElementById('sessionBackBtn')?.addEventListener('click', () => {
-        navigateTo('history');
-    });
-
-    if (telemetry && showEvidenceCharts) {
-        _mountEvidencePanel(container, telemetry, insights);
-    }
-
-    // Always show "Update Health Connect" on native — lets user pull fresh/additional data
-    if (window.Capacitor?.isNativePlatform?.()) {
-        _addHCUpdateButton(container, session, telemetry);
-    }
-}
-
-function _mountEvidencePanel(container, telemetry, insights) {
-    const panel = container.querySelector('.evidence-panel');
-    if (!panel) return;
-
-    const mountCharts = async () => {
-        if (panel.dataset.chartsMounted === '1') return;
-        await _renderCharts(container, telemetry, insights);
-        panel.dataset.chartsMounted = '1';
-    };
-
-    panel.addEventListener('toggle', () => {
-        if (panel.open) {
-            mountCharts().catch((err) => console.error('[charts] failed to mount', err));
-        }
-    });
-
-    if (panel.open) {
-        mountCharts().catch((err) => console.error('[charts] failed to mount', err));
-    }
-}
-
-function _chartSectionHTML(insights) {
-    const hasSpo2 = insights?.spo2?.average != null;
-    return `
-        <div class="chart-section">
-            <div class="summary-card">
-                <h3 class="card-heading">Heart Rate</h3>
-                <div class="chart-canvas-wrap"><canvas id="chart-hr"></canvas></div>
-            </div>
-            ${hasSpo2 ? `
-            <div class="summary-card">
-                <h3 class="card-heading">SpO&#x2082;</h3>
-                <div class="chart-canvas-wrap"><canvas id="chart-spo2"></canvas></div>
-            </div>
-            ` : ''}
-        </div>
-    `;
-}
-
-async function _renderCharts(container, telemetry, insights) {
-    const { hr = [], spo2 = [] } = telemetry;
-
-    // Use the first HR sample as the session start anchor for elapsed-time x-axis
-    const startMs = hr.length ? new Date(hr[0].timestamp).getTime() : 0;
-    const toElapsed = (isoStr) => (new Date(isoStr).getTime() - startMs) / 1000;
-
-    const hrData   = hr.map((p) => ({ x: toElapsed(p.timestamp), y: p.value }));
-    const spo2Data = spo2.map((p) => ({ x: toElapsed(p.timestamp), y: p.value }));
-
-    // All charts share the same x-axis range (session duration from HR data)
-    const xMax = hrData.length ? hrData[hrData.length - 1].x : undefined;
-
-    // — Heart Rate chart (with settle-time vertical line) —
-    const hrAnnotations = insights?.settleTime?.timestamp
-        ? [{ x: toElapsed(insights.settleTime.timestamp), label: 'Settle' }]
-        : [];
-    const hrCanvas = container.querySelector('#chart-hr');
-    if (hrCanvas && hrData.length) {
-        _activeCharts.push(await createChart(
-            hrCanvas,
-            annotatedLineChartConfig('HR', hrData, hrAnnotations, { color: '#EF5350', yLabel: 'bpm', xElapsed: true, xMax })
-        ));
-    }
-
-    // — SpO2 chart (torpor periods highlighted) —
-    const spo2Annotations = (insights?.spo2?.torpidPeriods || []).map((p) => ({
-        type: 'box', xMin: toElapsed(p.start), xMax: toElapsed(p.end), color: 'rgba(66,165,245,0.18)',
-    }));
-    const spo2Canvas = container.querySelector('#chart-spo2');
-    if (spo2Canvas && spo2Data.length) {
-        _activeCharts.push(await createChart(
-            spo2Canvas,
-            annotatedLineChartConfig('SpO₂', spo2Data, spo2Annotations, { color: '#7E57C2', yLabel: '%', xElapsed: true, xMax })
-        ));
-    }
-}
-
-function _insightsCard(insights, session, telemetry) {
-    if (!insights) {
-        return `
-            <div class="summary-card">
-                <h3 class="card-heading">Session Note</h3>
-                <p class="empty-state">No bio-data for this session.</p>
-            </div>
-        `;
-    }
-
-    const isHC = session?.telemetrySource === 'health_connect';
-    const sourceBadge = session?.telemetrySource
-        ? `<span class="source-badge ${isHC ? 'source-badge--hc' : 'source-badge--mock'}">${isHC ? 'Health Connect' : 'Mock Data'}</span>`
-        : '';
-    const summary = buildSessionSummary({ hr: telemetry?.hr || [], insights });
-
-    return `
+    if (generation!==renderGeneration) return;
+    const date=getSessionReferenceDate(session);
+    const native=window.Capacitor?.isNativePlatform?.();
+    const coverage=insights?.telemetryDiagnostics.coverage.hr;
+    const metric=(label,value)=>`<div class="insight-item"><span class="insight-label">${label}</span><span class="insight-value">${value}</span></div>`;
+    // A health refresh must not erase a reflection being typed in this session.
+    const draft=container.dataset.sessionId===id && container.querySelector('#sessionNote') ? {
+        feeling:container.querySelector('#sessionFeeling').value,note:container.querySelector('#sessionNote').value,
+    } : null;
+    const reflection=draft || session.reflection;
+    const validFeeling=['neutral','calm','distracted','sleepy'].includes(reflection?.feeling) ? reflection.feeling : 'neutral';
+    container.dataset.sessionId=id;
+    container.innerHTML=`<div class="container container--full">
+        <div class="view-header"><button class="back-btn" id="sessionBackBtn">← Back</button><h2 class="view-title">Session</h2></div>
+        <div class="session-meta"><div class="session-date">${date.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})} · ${date.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</div><div class="session-duration">${formatDuration(session.duration)}</div></div>
         <div class="summary-card session-summary-card">
-            <h3 class="card-heading">Session Note ${sourceBadge}</h3>
-            <div class="insight-grid insight-grid--summary">
-                <div class="insight-item">
-                    <span class="insight-label">Settle Time</span>
-                    <span class="insight-value">${insights.settleTime ? formatDuration(insights.settleTime.seconds) : '—'}</span>
-                </div>
-                <div class="insight-item">
-                    <span class="insight-label">HR Change</span>
-                    <span class="insight-value">${summary.delta != null ? formatHeartRateDelta(summary.delta) : '—'}</span>
-                </div>
-            </div>
-            <p class="session-summary-copy">${escapeHtml(summary.description)}</p>
+            <h3 class="card-heading">${insights ? 'Watch measurements':'Session saved'}</h3>
+            ${insights ? `<div class="insight-grid insight-grid--summary">${metric('Average HR',insights.avgHR!=null ? insights.avgHR+' bpm':'—')}${metric('HRV · RMSSD',insights.avgHRV!=null ? insights.avgHRV+' ms':'—')}</div>` : ''}
+            <p class="session-summary-copy" id="watchStatus">${escapeHtml(session.telemetryReason || (native?'Refresh after Samsung Health syncs to look for measurements.':'Watch data connects in the Android app.'))}</p>
+            ${coverage && telemetry?.hr.length ? `<p class="measurement-coverage">${telemetry.hr.length} HR readings · about ${Math.round(coverage.coveragePercent)}% sampled coverage. Gaps may limit summaries.</p>` : ''}
+            ${native ? '<button class="btn-text" id="refreshHealthBtn">Refresh watch data</button><p class="measurement-help">Open Samsung Health to sync first. HRV and breathing appear only when the provider supplies them.</p>':''}
         </div>
-    `;
-}
-
-function _evidencePanel(telemetry, insights, session, showEvidenceCharts) {
-    const summary = buildSessionSummary({ hr: telemetry?.hr || [], insights });
-
-    return `
-        <details class="evidence-panel" open>
-            <summary class="card-heading">See Session Evidence</summary>
-            <div class="evidence-summary-grid">
-                <div class="evidence-stat">
-                    <span class="insight-label">Avg HR</span>
-                    <span class="insight-value">${insights.avgHR != null ? `${insights.avgHR} bpm` : '—'}</span>
-                </div>
-                <div class="evidence-stat">
-                    <span class="insight-label">Lowest HR</span>
-                    <span class="insight-value">${insights.minHR != null ? `${insights.minHR} bpm` : '—'}</span>
-                </div>
-                <div class="evidence-stat">
-                    <span class="insight-label">HR Change</span>
-                    <span class="insight-value">${summary.delta != null ? formatHeartRateDelta(summary.delta) : '—'}</span>
-                </div>
-            </div>
-            ${showEvidenceCharts ? _chartSectionHTML(insights) : ''}
-            ${_diagnosticsPanel(telemetry, insights, session)}
-        </details>
-    `;
-}
-
-function _diagnosticsPanel(telemetry, insights, session) {
-    const { hr = [], hrv = [], temp = [], spo2 = [], resp = [] } = telemetry;
-    const src = session?.telemetrySource || 'unknown';
-    const reason = session?.telemetryReason || '';
-    const diag = insights?.telemetryDiagnostics;
-    const respMeta = insights?.respirationRate;
-
-    const stat = (arr, label) => {
-        if (!arr.length) return `<tr><td>${label}</td><td>0</td><td colspan="3">—</td></tr>`;
-        const vals = arr.map((p) => p.value);
-        const min = Math.min(...vals).toFixed(1);
-        const max = Math.max(...vals).toFixed(1);
-        const mean = (vals.reduce((s, v) => s + v, 0) / vals.length).toFixed(1);
-        return `<tr><td>${label}</td><td>${arr.length}</td><td>${min}</td><td>${max}</td><td>${mean}</td></tr>`;
-    };
-
-    const warnings = [];
-    if (respMeta?.source === 'insufficient_data') warnings.push('Insufficient data for respiration analysis');
-
-    const qr = session?.queriedRange;
-    const fmtTs = (iso) => iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
-    const queriedMins = qr ? ((new Date(qr.end) - new Date(qr.start)) / 60000).toFixed(1) : null;
-    const queriedLine = qr
-        ? `<p><strong>Queried:</strong> ${fmtTs(qr.start)} → ${fmtTs(qr.end)} (${queriedMins} min)</p>`
-        : '';
-
-    return `
-        <details class="diagnostics-panel">
-            <summary class="card-heading" style="cursor:pointer">Raw Data</summary>
-            <div class="diag-content">
-                <p><strong>Source:</strong> ${escapeHtml(src)}${reason ? ` — ${escapeHtml(reason)}` : ''}</p>
-                ${queriedLine}
-                <p><strong>Respiration:</strong> ${respMeta?.source || '—'} (${respMeta?.confidence || '—'})</p>
-                <table class="diag-table">
-                    <thead><tr><th>Signal</th><th>#</th><th>Min</th><th>Max</th><th>Mean</th></tr></thead>
-                    <tbody>
-                        ${stat(hr, 'HR')}
-                        ${stat(hrv, 'HRV')}
-                        ${stat(spo2, 'SpO2')}
-                        ${stat(resp, 'Resp')}
-                        ${stat(temp, 'Temp')}
-                    </tbody>
-                </table>
-                ${warnings.length ? warnings.map((w) => `<p class="diag-warning">${w}</p>`).join('') : ''}
-            </div>
-        </details>
-    `;
-}
-
-function _addHCUpdateButton(container, session, existingTelemetry) {
-    const card = container.querySelector('.summary-card');
-    if (!card) return;
-
-    const btn = document.createElement('button');
-    btn.className = 'btn primary hc-retry-btn';
-    btn.textContent = 'Update Health Connect';
-    btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        btn.textContent = 'Checking permissions…';
-        try {
-            // Ensure HC permissions before querying
-            let { granted } = await healthConnect.checkPermissions();
-            if (!granted) {
-                ({ granted } = await healthConnect.requestPermissions());
-                if (!granted) {
-                    btn.textContent = 'Permissions not granted — Update';
-                    btn.disabled = false;
-                    return;
-                }
-            }
-
-            btn.textContent = 'Querying Health Connect…';
-
-            // Fixed session window — always use the original meditation start/end
-            const endTs = session.endTimestamp;
-            const startTs = session.startTimestamp
-                || new Date(new Date(endTs).getTime() - session.duration * 1000).toISOString();
-            const incoming = await healthConnect.querySession(startTs, endTs);
-
-            // Filter HC results to the exact session window (HC may return extra data)
-            const startMs = new Date(startTs).getTime();
-            const endMs = new Date(endTs).getTime();
-            const clip = (arr) => (arr || []).filter((p) => {
-                const t = new Date(p.timestamp).getTime();
-                return t >= startMs && t <= endMs;
-            });
-
-            // Always replace with fresh data — no additive merge
-            const telemetry = {
-                hr:   clip(incoming.hr),
-                hrv:  clip(incoming.hrv),
-                spo2: clip(incoming.spo2),
-                resp: clip(incoming.resp),
-                temp: clip(incoming.temp),
-                source: 'health_connect',
-            };
-
-            if (!telemetry.hr.length) {
-                btn.textContent = 'No data yet — Update';
-                btn.disabled = false;
-                return;
-            }
-
-            const insights = analyzeSession(telemetry);
-            await _storage.saveTelemetry(session.id, telemetry);
-            session.hasTelemetry = true;
-            session.insights = insights;
-            session.telemetrySource = 'health_connect';
-            session.telemetryReason = `HR: ${telemetry.hr.length}, HRV: ${telemetry.hrv.length}, SpO2: ${telemetry.spo2.length}`;
-            session.queriedRange = { start: startTs, end: endTs };
-            await _storage.saveSession(session);
-            renderSessionView([session.id]);
-        } catch (err) {
-            console.error('[HC update]', err);
-            btn.textContent = 'Error — Update';
-            btn.disabled = false;
-        }
+        <form class="summary-card reflection-form" id="reflectionForm">
+            <h3 class="card-heading">Your reflection <span class="optional-label">optional</span></h3>
+            <label for="sessionFeeling">How did it feel?</label>
+            <select id="sessionFeeling" name="feeling">${[['neutral','Choose a feeling'],['calm','Calm'],['distracted','Distracted'],['sleepy','Sleepy']].map(([value,label])=>`<option value="${value}" ${value===validFeeling?'selected':''}>${label}</option>`).join('')}</select>
+            <label for="sessionNote">A short note</label><textarea id="sessionNote" name="note" rows="2" maxlength="2000">${escapeHtml(reflection?.note || '')}</textarea>
+            <button type="submit" class="btn-text">Save reflection</button><span id="reflectionStatus" role="status"></span>
+        </form>
+        ${insights ? `<details class="evidence-panel"><summary class="card-heading">Watch evidence</summary>
+            <div class="evidence-summary-grid">${metric('HR change',formatHeartRateDelta(computeHeartRateDelta(telemetry.hr)))}${metric('Measured breathing',insights.respirationRate.average!=null ? insights.respirationRate.average+' br/min':'—')}${metric('Average SpO₂',insights.spo2.average!=null ? insights.spo2.average+'%':'—')}${metric('HR stability',insights.settleTime ? formatDuration(insights.settleTime.seconds):'Insufficient evidence')}</div>
+            <p class="measurement-help">HR stability is a descriptive 60-second window, not a measure of meditation quality. No breathing rate is estimated from heart rate.</p>
+            ${shouldShowWatchEvidenceCharts(session,telemetry)?'<div class="chart-canvas-wrap"><canvas id="chart-hr"></canvas></div>':''}
+            <details class="diagnostics-panel"><summary>Measurement details</summary><div class="diag-content">${diagnostics(telemetry,insights)}</div></details>
+        </details>`:''}
+    </div>`;
+    container.querySelector('#sessionBackBtn').addEventListener('click',()=>navigateTo('history'));
+    container.querySelector('#reflectionForm').addEventListener('submit',async e=>{
+        e.preventDefault();const btn=e.currentTarget.querySelector('button');btn.disabled=true;
+        const feedback=container.querySelector('#reflectionStatus');
+        try {const saved=await updateStoredSession(_storage,id,{reflection:{feeling:container.querySelector('#sessionFeeling').value,note:container.querySelector('#sessionNote').value.trim()}});
+            if(!saved) throw new Error('Session deleted');feedback.textContent='Saved';}
+        catch (_) {feedback.textContent='Could not save. Try again.';}finally{btn.disabled=false;}
     });
-    card.appendChild(btn);
+    container.querySelector('#refreshHealthBtn')?.addEventListener('click',async e=>{
+        const btn=e.currentTarget;btn.disabled=true;btn.textContent='Refreshing…';
+        try {await refreshSessionTelemetry(_storage,id,{requestPermissions:true});
+            if(window.location.hash===`#session/${id}`) await renderSessionView([id]);}
+        catch (_){btn.disabled=false;btn.textContent='Try Refresh again';}
+    });
+    const panel=container.querySelector('.evidence-panel');
+    panel?.addEventListener('toggle',async()=>{
+        if(!panel.open || panel.dataset.mounted) return;panel.dataset.mounted='1';
+        const canvas=container.querySelector('#chart-hr');if(!canvas) return;
+        try {
+            const start=Date.parse(session.startTimestamp),points=[];
+            for (let i=0;i<telemetry.hr.length;i++) {
+                const p=telemetry.hr[i],elapsed=(Date.parse(p.timestamp)-start)/1000;
+                if(i && Date.parse(p.timestamp)-Date.parse(telemetry.hr[i-1].timestamp)>15_000) points.push({x:elapsed-.001,y:null});
+                points.push({x:elapsed,y:p.value});
+            }
+            const chart=await createChart(canvas,annotatedLineChartConfig('HR',points,[],{color:'#EF5350',yLabel:'bpm',xElapsed:true,xMax:(Date.parse(session.endTimestamp)-start)/1000}));
+            if(generation!==renderGeneration)chart.destroy();else _activeCharts.push(chart);
+        }catch(err){console.warn('[chart]',err);}
+    });
+}
+function diagnostics(telemetry,insights) {
+    const d=insights.telemetryDiagnostics;
+    return `<table class="diag-table"><thead><tr><th>Signal</th><th>Readings</th><th>Status</th></tr></thead><tbody>${[['hr','HR'],['hrv','HRV · RMSSD'],['resp','Breathing'],['spo2','SpO₂']].map(([key,label])=>`<tr><td>${label}</td><td>${telemetry[key].length}</td><td>${escapeHtml(d.readStatus?.[key] || 'stored')}</td></tr>`).join('')}</tbody></table>
+    <p>Largest HR gap: ${d.coverage.hr.maxGapSeconds!=null?Math.round(d.coverage.hr.maxGapSeconds)+' seconds':'—'}</p>
+    ${Object.entries(d.sources).filter(([,sources])=>sources.length).map(([key,sources])=>`<p>${escapeHtml(key)} source: ${sources.map(s=>escapeHtml(s.sourceName || s.sourceId || 'Health Connect')).join(', ')}</p>`).join('')}
+    ${Object.entries(d.errors || {}).map(([key,error])=>`<p>${escapeHtml(key)}: ${escapeHtml(error)}</p>`).join('')}`;
 }

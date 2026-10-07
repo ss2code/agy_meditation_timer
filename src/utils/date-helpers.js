@@ -164,7 +164,7 @@ export function getLast30DaysData(sessions, days = 30) {
                 const d = getSessionReferenceDate(s);
                 return d >= dayStart && d <= dayEnd;
             })
-            .reduce((sum, s) => sum + Math.floor(s.duration / 60), 0);
+            .reduce((sum, s) => sum + s.duration / 60, 0);
 
         labels.push(label);
         data.push(mins);

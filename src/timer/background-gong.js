@@ -1,331 +1,115 @@
-// background-gong.js — Local notification scheduling for gong events.
-//
-// v8 REWRITE — fundamentals changed:
-//
-//   STATIC IMPORT of @capacitor/local-notifications. The previous dynamic
-//   import (`await import(...)`) hung on certain Android WebViews, blocking
-//   all notification scheduling for the entire session. Static imports are
-//   resolved at bundle time by Vite — no async, no hanging.
-//
-//   CHANNEL CREATION: attempted at boot AND verified before scheduling.
-//   Channels persist across app restarts on Android. On Android 8+, if a
-//   notification references a channel that doesn't exist, the notification
-//   is SILENTLY DROPPED — no sound, no display. So we MUST ensure channels
-//   exist before any notification fires. The localStorage flag tracks this.
-//
-//   MULTI-STRIKE THROTTLE: Android's setExactAndAllowWhileIdle() (used by
-//   the Capacitor plugin) has a 9-minute per-app throttle in Doze mode.
-//   Multi-strike gongs (2+ strikes 7s apart) will only play the first strike
-//   while backgrounded. This is an OS limitation, not a bug.
-//
-// On web (non-Capacitor), all exported functions are silent no-ops.
-
+// A single Android alarm plays the entire cue. Separate strike alarms are
+// throttled by Android Doze and cannot reliably produce multiple strikes.
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Capacitor } from '@capacitor/core';
 import { ForegroundService } from '@capawesome-team/capacitor-android-foreground-service';
-
 const isNative = Capacitor.isNativePlatform();
-
-const CHANNEL_ID_GONG    = 'gong';        // custom gong.wav sound
-const CHANNEL_ID_DEFAULT = 'gong_diag';   // Android system default chime
-const NOTIF_SOUND        = 'gong';        // matches res/raw/gong.wav
-const STRIKE_GAP_SEC     = 7;
-const MAX_SESSION_SEC    = 7200;
-
-// ── Runtime config (persisted in localStorage) ────────────────────────────
-
-const CONFIG_KEY = 'gong_config';
-
-function _getConfig() {
-    try { return JSON.parse(localStorage.getItem(CONFIG_KEY) || '{}'); } catch (_) { return {}; }
+let nativeAudioEnabled=false;
+export function shouldUseNativeGongs() { return isNative && nativeAudioEnabled; }
+export async function checkGongNotificationPermission() {
+    if (!isNative) return true;
+    try { nativeAudioEnabled=(await LocalNotifications.checkPermissions()).display==='granted'; }
+    catch (_) { nativeAudioEnabled=false; }
+    return nativeAudioEnabled;
 }
-
-/** Get the currently configured gong interval in seconds (300 or 900). */
-export function getGongIntervalSec() {
-    const val = _getConfig().intervalSec;
-    if (val === 120) return 300; // migrate old 2-min setting
-    return val ?? 900; // default 15 min
-}
-
-export function setGongIntervalSec(sec) {
-    const cfg = _getConfig();
-    cfg.intervalSec = sec;
-    localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg));
-    _log(`Gong interval → ${sec}s (${sec === 900 ? '15 min' : '5 min'})`);
-}
-
-/** Whether to use the Android system default chime (true) or custom gong.wav (false). */
-export function getUseDefaultSound() {
-    return _getConfig().useDefaultSound ?? false;
-}
-
-export function setUseDefaultSound(useDefault) {
-    const cfg = _getConfig();
-    cfg.useDefaultSound = useDefault;
-    localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg));
-    _log(`Sound → ${useDefault ? 'Android system chime' : 'custom gong.wav'}`);
-}
-
-// ── On-device diagnostic logging ─────────────────────────────────────────
-
 const LOG_KEY = 'gong_debug_log';
-const MAX_LOG_ENTRIES = 200;
-
-function _log(msg) {
-    const ts = new Date().toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    const entry = `[${ts}] ${msg}`;
-    console.log(`[bg-gong] ${entry}`);
-    try {
-        const logs = JSON.parse(localStorage.getItem(LOG_KEY) || '[]');
-        logs.push(entry);
-        if (logs.length > MAX_LOG_ENTRIES) logs.splice(0, logs.length - MAX_LOG_ENTRIES);
-        localStorage.setItem(LOG_KEY, JSON.stringify(logs));
-    } catch (_) { /* storage full */ }
+export const GONG_LIMIT_SEC = 5400;
+export function getGongIntervalSec() { return 900; }
+// Legacy debug preferences no longer alter production timing or sounds.
+export function getUseDefaultSound() { return false; }
+export function getDiagnosticLogs() { try { return JSON.parse(localStorage.getItem(LOG_KEY) || '[]'); } catch (_) { return []; } }
+export function clearDiagnosticLogs() { localStorage.removeItem(LOG_KEY); }
+export function logGongDiagnostic(msg) {
+    const entry = `[${new Date().toISOString()}] ${msg}`;
+    console.log(`[gong] ${entry}`);
+    try { localStorage.setItem(LOG_KEY, JSON.stringify([...getDiagnosticLogs(), entry].slice(-200))); } catch (_) {}
 }
-
-export function getDiagnosticLogs() {
-    try { return JSON.parse(localStorage.getItem(LOG_KEY) || '[]'); } catch (_) { return []; }
+const soundFor = strikes => strikes === 1 ? 'gong' : `gong_${strikes}`;
+const channelFor = strikes => `gong_v10_${strikes}`;
+let channelsPromise;
+async function ensureChannels() {
+    if (!channelsPromise) channelsPromise = Promise.all(Array.from({ length: 6 }, (_, i) => LocalNotifications.createChannel({
+        id: channelFor(i+1), name: `Meditation Gong · ${i+1} ${i ? 'strikes' : 'strike'}`,
+        description: 'Complete meditation interval cue', importance: 4, sound: soundFor(i+1), vibration: false,
+    }))).catch(err => { channelsPromise = null; throw err; });
+    await channelsPromise;
 }
-
-export function clearDiagnosticLogs() {
-    localStorage.removeItem(LOG_KEY);
+function isGongId(id) { return (id >= 710000 && id <= 720000) || (id >= 1 && id <= 99); }
+async function cancelOwned(stopDelivered=false) {
+    const { notifications } = await LocalNotifications.getPending();
+    // Include known cue IDs so cancel also stops a delivered cue's notification
+    // sound when the user pauses midway through a multiple-strike sequence.
+    const ids=new Set([...(stopDelivered ? [15,900,1800,2700,3600,4500,5400].map(t=>710000+t):[]),...notifications.filter(n=>isGongId(n.id)).map(n=>n.id)]);
+    const owned = [...ids].map(id=>({id}));
+    if (owned.length) await LocalNotifications.cancel({ notifications: owned });
 }
-
-// ── Notification delivery listener (registered once at module load) ──────
-
-if (isNative) {
-    try {
-        LocalNotifications.addListener('localNotificationReceived', (notif) => {
-            _log(`NOTIF DELIVERED #${notif.id}: "${notif.body}"`);
-        });
-    } catch (_) { /* ignore on web */ }
+// Serialize schedule/cancel operations: a quick Pause cannot be overtaken by an
+// unfinished Start schedule. Reading OS pending alarms also handles app restarts.
+let operationQueue = Promise.resolve();
+const nativeCueObservers = new Set();
+export function observeNativeCues(callback) { nativeCueObservers.add(callback);return () => nativeCueObservers.delete(callback); }
+function enqueue(operation) {
+    operationQueue = operationQueue.catch(() => {}).then(operation).catch(err => { nativeAudioEnabled=false;logGongDiagnostic(`Native gong error: ${err.message || err}`); });
+    return operationQueue;
 }
-
-// ── Channel creation (once ever, persisted) ──────────────────────────────
-
-const CHANNELS_KEY = 'gong_channels_v2';
-
-async function _createChannels() {
-    await LocalNotifications.createChannel({
-        id: CHANNEL_ID_GONG,
-        name: 'Meditation Gong',
-        description: 'Custom gong sound for meditation intervals',
-        importance: 5,
-        sound: NOTIF_SOUND,
-        vibration: false,
-    });
-    await LocalNotifications.createChannel({
-        id: CHANNEL_ID_DEFAULT,
-        name: 'Meditation Gong (Chime)',
-        description: 'Android system default chime',
-        importance: 5,
-        vibration: true,
-    });
-    localStorage.setItem(CHANNELS_KEY, '1');
-}
-
-/**
- * Ensure notification channels exist. Called at boot and before each schedule.
- * Channels persist across app restarts on Android — we only create once and
- * track via localStorage. If creation times out, we'll retry next time.
- */
-async function _ensureChannels() {
-    if (localStorage.getItem(CHANNELS_KEY) === '1') return;
-
-    _log('Creating notification channels...');
-    try {
-        await Promise.race([
-            _createChannels(),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout 5s')), 5000)),
-        ]);
-        _log('Channels created ✓');
-    } catch (e) {
-        _log(`Channel creation failed: ${e.message} — notifications may be silent`);
-    }
-}
-
-/**
- * Called at app boot (from main.js). Creates notification channels and
- * requests permissions. Both are best-effort with timeouts.
- */
 export async function initBackgroundGongs() {
     if (!isNative) return;
-    _log('initBackgroundGongs()');
-
-    await _ensureChannels();
-
-    // Best-effort permission request
-    try {
-        const { display } = await Promise.race([
-            LocalNotifications.checkPermissions(),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000)),
-        ]);
-        _log(`Permission: ${display}`);
-        if (display !== 'granted') {
-            const result = await LocalNotifications.requestPermissions();
-            _log(`Permission request → ${result.display}`);
-        }
-    } catch (e) {
-        _log(`Permission check skipped: ${e.message}`);
-    }
+    await enqueue(async () => {
+        await ensureChannels(); await cancelOwned(true);
+        const { display } = await LocalNotifications.checkPermissions();
+        const result=display==='granted' ? {display} : await LocalNotifications.requestPermissions();
+        nativeAudioEnabled=result.display==='granted';
+    });
+    LocalNotifications.addListener('localNotificationReceived', n => {
+        const elapsedSec=Number(n.extra?.elapsedSec ?? (n.id-710000));
+        const strikes=Number(n.extra?.strikes ?? (elapsedSec===15?1:elapsedSec/900));
+        logGongDiagnostic(`DELIVERED id=${n.id} cue=${elapsedSec} strikes=${strikes}`);
+        nativeCueObservers.forEach(callback => callback({elapsedSec,strikes}));
+    });
 }
-
-// ── Gong schedule computation (pure function — used by tests) ────────────
-
-/**
- * Compute the flat list of notification entries for all future gong events.
- * Uses the runtime-configured interval (getGongIntervalSec()).
- */
 export function computeGongSchedule(elapsedSec, nowMs) {
-    const interval = getGongIntervalSec();
-    const entries = [];
-    let id = 1;
-
-    // Settling gong at t=15
-    if (15 > elapsedSec) {
-        entries.push({ id: id++, fireAt: new Date(nowMs + (15 - elapsedSec) * 1000) });
-    }
-
-    // Interval gongs
-    for (let t = interval; t <= MAX_SESSION_SEC; t += interval) {
-        if (t <= elapsedSec) continue;
-        const strikes = t / interval;
-        const baseMsFromNow = (t - elapsedSec) * 1000;
-        for (let k = 0; k < strikes; k++) {
-            entries.push({ id: id++, fireAt: new Date(nowMs + baseMsFromNow + k * STRIKE_GAP_SEC * 1000) });
-        }
-    }
-
-    return entries;
+    const cues = [15,900,1800,2700,3600,4500,5400];
+    return cues.filter(t => t > elapsedSec).map(t => {
+        const strikes = t === 15 ? 1 : t/900;
+        return { id: 710000+t, elapsedSec:t, strikes, sound:soundFor(strikes), fireAt: new Date(nowMs + (t-elapsedSec)*1000) };
+    });
 }
-
-// ── Scheduling ───────────────────────────────────────────────────────────
-
-let _scheduledIds = [];
-
-/**
- * Schedule local notifications for all future gong events.
- *
- * Ensures notification channels exist before scheduling. On Android 8+,
- * a notification referencing a missing channel is silently dropped — the
- * alarm fires but nothing displays and no sound plays. We check the
- * localStorage flag and create channels inline if needed (3s timeout).
- */
-export async function scheduleBackgroundGongs(elapsedSec, caller = 'unknown') {
-    if (!isNative) return;
-
-    _log(`schedule(${elapsedSec}s) by:${caller}`);
-
-    // CRITICAL: Ensure channels exist. Without channels, notifications are
-    // silently dropped when the alarm fires — no sound, no display.
-    await _ensureChannels();
-
-    // Cancel any previously scheduled notifications
-    await cancelBackgroundGongs('pre-schedule');
-
-    const nowMs = Date.now();
-    const schedule = computeGongSchedule(elapsedSec, nowMs);
-    if (schedule.length === 0) { _log('No future gongs to schedule'); return; }
-
-    const useDefault = getUseDefaultSound();
-    const channelId  = useDefault ? CHANNEL_ID_DEFAULT : CHANNEL_ID_GONG;
-    const soundLabel = useDefault ? 'system chime' : 'gong.wav';
-
-    const notifications = schedule.map(e => ({
-        id: e.id,
-        title: 'Meditation',
-        body: `Gong #${e.id}`,
-        schedule: { at: e.fireAt, allowWhileIdle: true },
-        sound: useDefault ? undefined : NOTIF_SOUND,
-        channelId,
-        smallIcon: 'ic_launcher_foreground',
-        autoCancel: true,
-    }));
-
-    // Log timing info
-    const fmtTime = (d) => d.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    const first = schedule[0].fireAt;
-    const last  = schedule[schedule.length - 1].fireAt;
-    _log(`${notifications.length} notifs | sound:${soundLabel} | first at ${fmtTime(first)} (in ${Math.round((first - nowMs) / 1000)}s) | last at ${fmtTime(last)}`);
-
-    try {
-        await LocalNotifications.schedule({ notifications });
-        _scheduledIds = notifications.map(n => n.id);
-        _log(`schedule SUCCESS — ${_scheduledIds.length} total`);
-
-        // Verify
-        const { notifications: pending } = await LocalNotifications.getPending();
-        _log(`VERIFY: ${pending.length} pending in system`);
-        if (pending.length === 0) {
-            _log('⚠ ZERO pending — Android may have rejected. Channels created: ' + (localStorage.getItem(CHANNELS_KEY) === '1'));
-        }
-    } catch (err) {
-        _log(`schedule FAILED: ${err.message || err}`);
-    }
+export function scheduleBackgroundGongs(elapsedSec, caller = '') {
+    if (!isNative) return Promise.resolve();
+    // Anchor to the call time, not time spent waiting for the native queue.
+    const now = Date.now();
+    return enqueue(async () => {
+        if (!await checkGongNotificationPermission()) { await cancelOwned();logGongDiagnostic('Notifications denied: foreground Web Audio only');return; }
+        await ensureChannels(); await cancelOwned();
+        const schedule = computeGongSchedule(elapsedSec, now).filter(e => e.fireAt.getTime() > Date.now());
+        if (!schedule.length) return;
+        await LocalNotifications.schedule({ notifications: schedule.map(e => ({
+            id:e.id, title:'Meditation', body:`${Math.round(e.elapsedSec/60)} min · ${e.strikes} ${e.strikes === 1 ? 'strike' : 'strikes'}`,
+            schedule:{ at:e.fireAt, allowWhileIdle:true }, sound:e.sound, channelId:channelFor(e.strikes),
+            smallIcon:'ic_launcher_foreground', autoCancel:true, extra:{elapsedSec:e.elapsedSec,strikes:e.strikes},
+        })) });
+        logGongDiagnostic(`SCHEDULE ${caller} elapsed=${elapsedSec}: ${schedule.map(e => `${e.elapsedSec}s/${e.strikes}/${e.sound}`).join(', ')}`);
+    });
 }
-
-export async function cancelBackgroundGongs(caller = 'unknown') {
-    if (!isNative || _scheduledIds.length === 0) return;
-
-    _log(`cancel(${_scheduledIds.length}) by:${caller}`);
-    try {
-        await LocalNotifications.cancel({ notifications: _scheduledIds.map(id => ({ id })) });
-        _log('cancel SUCCESS');
-    } catch (err) {
-        _log(`cancel FAILED: ${err.message || err}`);
-    }
-    _scheduledIds = [];
+export function cancelBackgroundGongs(caller = '') {
+    if (!isNative) return Promise.resolve();
+    return enqueue(async () => { await cancelOwned(true); logGongDiagnostic(`CANCEL ${caller}`); });
 }
-
-// ── Foreground Service ───────────────────────────────────────────────────
-
-export async function startMeditationForegroundService() {
-    if (!isNative) return;
-    try {
-        await ForegroundService.startForegroundService({
-            id: 100, // Unique ID for the persistent notification
-            title: 'Meditation in Progress',
-            body: 'Timer is running and background gongs are scheduled.',
-            smallIcon: 'ic_launcher_foreground',
-        });
-        _log('Foreground Service started');
-    } catch (e) {
-        _log(`Foreground Service start failed: ${e.message || e}`);
-    }
+// Foreground start/stop are serialized too, avoiding an orphan service after a quick pause.
+let serviceQueue = Promise.resolve();
+export function startMeditationForegroundService() {
+    if (!isNative) return Promise.resolve();
+    serviceQueue = serviceQueue.catch(() => {}).then(() => ForegroundService.startForegroundService({ id:100, title:'Meditation in progress', body:'Timer running · gongs every 15 minutes through 90 minutes', smallIcon:'ic_launcher_foreground' })).catch(err => logGongDiagnostic(`Service: ${err.message}`));
+    return serviceQueue;
 }
-
-export async function stopMeditationForegroundService() {
-    if (!isNative) return;
-    try {
-        await ForegroundService.stopForegroundService();
-        _log('Foreground Service stopped');
-    } catch (e) {
-        _log(`Foreground Service stop failed: ${e.message || e}`);
-    }
+export function stopMeditationForegroundService() {
+    if (!isNative) return Promise.resolve();
+    serviceQueue = serviceQueue.catch(() => {}).then(() => ForegroundService.stopForegroundService()).catch(err => logGongDiagnostic(`Service: ${err.message}`));
+    return serviceQueue;
 }
-
-// ── Exact alarm permission (UI banner) ───────────────────────────────────
-
 export async function checkExactAlarmPermission() {
     if (!isNative) return true;
-    try {
-        const result = await Promise.race([
-            LocalNotifications.checkExactNotificationSetting(),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000)),
-        ]);
-        _log(`exactAlarm: ${result.exact_alarm}`);
-        return result.exact_alarm === 'granted';
-    } catch (e) {
-        _log(`exactAlarm check skipped: ${e.message}`);
-        return true; // assume granted if we can't check
-    }
+    try { return (await LocalNotifications.checkExactNotificationSetting()).exact_alarm === 'granted'; }
+    catch (_) { return false; }
 }
-
-export async function requestExactAlarmSetting() {
-    if (!isNative) return;
-    try {
-        await LocalNotifications.changeExactNotificationSetting();
-    } catch (e) {
-        console.warn('[background-gong] changeExactNotificationSetting failed:', e);
-    }
-}
+export async function requestExactAlarmSetting() { if (isNative) await LocalNotifications.changeExactNotificationSetting(); }

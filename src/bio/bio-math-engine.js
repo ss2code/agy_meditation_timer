@@ -4,9 +4,11 @@
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-/** bpm below which a window counts as "deep/breathless" (general insight) */
-const BREATHLESS_BPM = 6;
-/** bpm below which a window is a torpor candidate (strict, requires SpO2 confirmation) */
+// Increment when the analysis contract changes so cached insights can be refreshed.
+export const ANALYSIS_VERSION = 2;
+const SERIES_KEYS = ['hr', 'hrv', 'rr', 'temp', 'spo2', 'resp'];
+const MAX_OBSERVED_GAP_MS = 15_000;
+// Legacy experimental thresholds below are not used by analyzeSession.
 const TORPOR_BPM = 4;
 const SPO2_ABS_THRESHOLD = 94;   // % hard floor for torpor
 const SPO2_DROP_THRESHOLD = 3;   // % relative drop from baseline for torpor
@@ -18,39 +20,36 @@ const SPO2_DROP_THRESHOLD = 3;   // % relative drop from baseline for torpor
  * "Settled" = stays in the 5% band continuously for >= 60s.
  *
  * @param {Array<{timestamp: string, value: number}>} hrSeries
+ * Requires a full observed 60-second run with no gap over 15 seconds.
+ * This describes the recorded HR pattern, not a meditation or mental state.
+ * @param {{startTimestamp?: string, endTimestamp?: string, activeIntervals?: Array}} [options]
  * @returns {{ seconds: number, timestamp: string } | null}
  */
-export function calculateSettleTime(hrSeries) {
-    if (!hrSeries || hrSeries.length < 2) return null;
-
-    const sessionStart = new Date(hrSeries[0].timestamp).getTime();
-
-    // Exclude first 30s as warm-up noise
-    const stable = hrSeries.filter(
-        (p) => new Date(p.timestamp).getTime() - sessionStart >= 30_000
-    );
+export function calculateSettleTime(hrSeries, options = {}) {
+    const hr = normalizeTelemetry({ hr: hrSeries }, options).hr;
+    if (hr.length < 2) return null;
+    const sessionStart = _timestampMs(options.startTimestamp) ?? Date.parse(hr[0].timestamp);
+    const stable = hr.filter((p) => Date.parse(p.timestamp) - sessionStart >= 30_000);
     if (stable.length === 0) return null;
-
-    const minHR = Math.min(...stable.map((p) => p.value));
+    const minHR = stable.reduce((min, p) => Math.min(min, p.value), Infinity);
     const upperBand = minHR * 1.05;
-    const WINDOW_MS = 60_000;
-
-    for (let i = 0; i < hrSeries.length; i++) {
-        const windowStart = new Date(hrSeries[i].timestamp).getTime();
-        const windowEnd = windowStart + WINDOW_MS;
-
-        const inWindow = hrSeries.filter((p) => {
-            const t = new Date(p.timestamp).getTime();
-            return t >= windowStart && t <= windowEnd;
-        });
-
-        if (inWindow.length === 0) continue;
-        if (inWindow.every((p) => p.value >= minHR && p.value <= upperBand)) {
-            return {
-                seconds: Math.round((windowStart - sessionStart) / 1000),
-                timestamp: hrSeries[i].timestamp,
+    let runStart = null;
+    let previousMs = null;
+    let previousPoint = null;
+    for (const p of stable) {
+        const ms = Date.parse(p.timestamp);
+        if (p.value < minHR || p.value > upperBand) {
+            runStart = null;
+        } else {
+            if (runStart === null || ms - previousMs > MAX_OBSERVED_GAP_MS
+                || !_sameActiveInterval(previousMs, ms, options) || !_sameSource(previousPoint, p)) runStart = p;
+            const runMs = Date.parse(runStart.timestamp);
+            if (ms - runMs >= 60_000) return {
+                seconds: Math.round((runMs - sessionStart) / 1000), timestamp: runStart.timestamp,
             };
         }
+        previousMs = ms;
+        previousPoint = p;
     }
     return null;
 }
@@ -72,8 +71,9 @@ export function computeRMSSD(rrIntervals) {
 }
 
 /**
- * Extract breathing rate from HRV RR intervals via Respiratory Sinus Arrhythmia (RSA).
- * Input: per-beat RR intervals (ms). Delegates to _extractRespiration.
+ * Experimental spectral helper for synthetic/raw RR fixtures only.
+ * Health Connect HRV readings are already RMSSD and cannot be used here.
+ * This algorithm is not validated for physiological breathing measurements.
  *
  * @param {Array<{timestamp: string, value: number}>} rrIntervals - ms between beats
  * @param {number} [windowSeconds=60]
@@ -84,10 +84,8 @@ export function extractRespirationFromHRV(rrIntervals, windowSeconds = 60) {
 }
 
 /**
- * Extract breathing rate from HR bpm series via Respiratory Sinus Arrhythmia (RSA).
- * HR rises on inhale and falls on exhale — same bandpass/zero-crossing algorithm as
- * extractRespirationFromHRV, but operates on the bpm signal directly.
- * Used when raw RR intervals are unavailable (e.g. Health Connect).
+ * Experimental spectral helper for synthetic HR fixtures only.
+ * Not a measured respiratory rate and not used in session analysis.
  *
  * @param {Array<{timestamp: string, value: number}>} hrSeries - bpm values
  * @param {number} [windowSeconds=60]
@@ -107,9 +105,8 @@ export function extractRespirationFromHR(hrSeries, windowSeconds = 60) {
  *    via DFT with Hanning window + parabolic interpolation
  * 4. Return a reading every 30 s
  *
- * Previous approach (zero-crossing counting) undercounted when RSA amplitude
- * was low — common with sparse, pre-averaged Health Connect HR data.
- * Spectral peak detection finds the dominant oscillation regardless of amplitude.
+ * Intended for mathematical fixtures; a spectral peak does not establish that
+ * a signal comes from breathing. Session analysis uses measured respiration only.
  *
  * @param {Array<{timestamp: string, value: number}>} series
  * @param {number} windowSeconds
@@ -147,6 +144,7 @@ function _extractRespiration(series, windowSeconds) {
 
     for (let start = 0; start + winSamples <= detrended.length; start += stepSamples) {
         const freq = _dominantRespFrequency(detrended, start, start + winSamples, RATE);
+        if (!freq) continue;
         const bpm = parseFloat((freq * 60).toFixed(1));
         result.push({
             timestamp: new Date(startMs + (start / RATE) * 1000).toISOString(),
@@ -157,8 +155,7 @@ function _extractRespiration(series, windowSeconds) {
 }
 
 /**
- * Analyze skin temperature for the Surrender Heatmap.
- * Rising temp = peripheral vasodilation = sympathetic withdrawal.
+ * Summarize recorded temperature change. A trend alone cannot establish its cause.
  *
  * @param {Array<{timestamp: string, value: number}>} tempSeries - Celsius
  * @returns {{
@@ -183,9 +180,8 @@ export function analyzeSkinTemperature(tempSeries) {
 }
 
 /**
- * Detect torpor: correlated drop in both respiration and SpO2.
- * Torpor = throat muscle relaxation into sleep; distinct from transcendence
- * (where breathing slows but SpO2 remains stable).
+ * Legacy experimental threshold helper for fixtures; not a torpor diagnosis.
+ * No validated relationship to meditation state. Not used by analyzeSession.
  *
  * @param {Array<{timestamp: string, breathsPerMinute: number}>} respiration
  * @param {Array<{timestamp: string, value: number}>} spo2Series
@@ -218,7 +214,8 @@ export function detectTorpor(respiration, spo2Series) {
 }
 
 /**
- * Classify overall session quality from computed insights.
+ * Legacy experimental fixture labels, without validated meditation-state meaning.
+ * Not used by analyzeSession or trustworthy for recorded sessions.
  *
  * Priority order: somnolent > deep_absorption > absorbed > settling > restless
  *
@@ -245,109 +242,79 @@ export function classifySession(insights) {
  *
  * @param {{
  *   hr:   Array<{timestamp: string, value: number}>,
- *   hrv:  Array<{timestamp: string, value: number}>,
+ *   hrv:  Array<{timestamp: string, value: number}>, // precomputed RMSSD in ms
+ *   rr?:  Array<{timestamp: string, value: number}>, // explicitly raw synthetic RR in ms
  *   temp: Array<{timestamp: string, value: number}>,
  *   spo2: Array<{timestamp: string, value: number}>,
  *   resp?: Array<{timestamp: string, value: number}>  // optional: direct respiratory rate (br/min) from Health Connect
  * }} telemetry
- * @returns {Object} insights
+ * @param {{startTimestamp?: string, endTimestamp?: string, activeIntervals?: Array}} [options]
+ * @returns {Object} descriptive summaries, without meditation-state interpretation
  */
-export function analyzeSession(telemetry) {
-    const { hr = [], hrv = [], temp = [], spo2 = [], resp = [] } = telemetry;
-
-    const rrValues = hrv.map((p) => p.value);
-
-    // Respiration source priority:
-    // 1. Direct respiratory rate from Health Connect (resp field)
-    // 2. RSA extraction from dense RR intervals (mock/raw HRV)
-    // 3. RSA extraction from HR bpm (fallback for real data without raw RR)
-    let respirationSource = 'insufficient_data';
-    let respirationConfidence = 'none';
-    let respirationWarning;
-    let respiration;
-
-    if (resp.length) {
-        respiration = resp.map((p) => ({ timestamp: p.timestamp, breathsPerMinute: p.value }));
-        respirationSource = 'health_connect_direct';
-        respirationConfidence = 'high';
-    } else if (hrv.length >= 10) {
-        respiration = extractRespirationFromHRV(hrv);
-        if (respiration.length) {
-            respirationSource = 'rsa_hrv';
-            respirationConfidence = 'medium';
-        } else if (computeEffectiveSampleRate(hrv) > 0 && computeEffectiveSampleRate(hrv) < 0.66) {
-            respirationSource = 'insufficient_data';
-            respirationConfidence = 'low';
-            respirationWarning = 'Insufficient sampling rate for accurate respiration detection';
-        }
-    } else {
-        respiration = extractRespirationFromHR(hr);
-        if (respiration.length) {
-            respirationSource = 'rsa_hr';
-            respirationConfidence = 'low';
-        } else if (computeEffectiveSampleRate(hr) > 0 && computeEffectiveSampleRate(hr) < 0.66) {
-            respirationSource = 'insufficient_data';
-            respirationConfidence = 'low';
-            respirationWarning = 'Insufficient sampling rate for accurate respiration detection';
-        }
-    }
-    if (!respiration) respiration = [];
-    const tempAnalysis = analyzeSkinTemperature(temp);
-
-    // Respiration stats
-    const breathlessPeriods = respiration.filter((p) => p.breathsPerMinute < BREATHLESS_BPM);
-    const avgResp = respiration.length
-        ? parseFloat((respiration.reduce((s, p) => s + p.breathsPerMinute, 0) / respiration.length).toFixed(1))
-        : null;
-    const minResp = respiration.length
-        ? parseFloat(Math.min(...respiration.map((p) => p.breathsPerMinute)).toFixed(1))
-        : null;
-
-    const torpor    = detectTorpor(respiration, spo2);
-    const settleTime = calculateSettleTime(hr);
-
-    const avgHR  = hr.length   ? Math.round(hr.reduce((s, p) => s + p.value, 0) / hr.length)     : null;
-    const avgHRV = rrValues.length ? parseFloat(computeRMSSD(rrValues).toFixed(1))                : null;
-    const avgSpo2 = spo2.length
-        ? parseFloat((spo2.reduce((s, p) => s + p.value, 0) / spo2.length).toFixed(1))
-        : null;
-
-    const insights = {
-        settleTime,
-        avgHR,
-        minHR: hr.length   ? parseFloat(Math.min(...hr.map((p) => p.value)).toFixed(1))   : null,
-        maxHR: hr.length   ? parseFloat(Math.max(...hr.map((p) => p.value)).toFixed(1))   : null,
+export function analyzeSession(telemetry = {}, options = {}) {
+    const normalized = normalizeTelemetry(telemetry, options);
+    const { hr, hrv, rr, temp, spo2, resp } = normalized;
+    const source = normalized.source ?? 'unknown';
+    const syntheticRR = source === 'mock' && !hrv.length && rr.length >= 2;
+    const ambiguousMockHRV = source === 'mock' && hrv.length && normalized.hrvMetric !== 'rmssd';
+    const avgHRV = ambiguousMockHRV ? null : syntheticRR ? Number(computeRMSSD(rr.map((p) => p.value)).toFixed(1)) : _average(hrv);
+    const { frictionPeriods: declinePeriods, ...temperatureSummary } = analyzeSkinTemperature(temp);
+    const bounds = _analysisBounds(normalized, options);
+    return {
+        analysisVersion: ANALYSIS_VERSION,
+        telemetrySource: source,
+        settleTime: calculateSettleTime(hr, options),
+        avgHR: _average(hr, 0),
+        minHR: _minimum(hr),
+        maxHR: hr.length ? hr.reduce((max, p) => Math.max(max, p.value), -Infinity) : null,
         avgHRV,
+        hrvMetric: ambiguousMockHRV ? 'unknown' : syntheticRR ? 'synthetic_rr_rmssd' : 'rmssd',
         respirationRate: {
-            average: avgResp,
-            minimum: minResp,
-            breathlessPeriodsCount: breathlessPeriods.length,
-            breathlessTotalSeconds: breathlessPeriods.length * 30, // step = 30 s
-            source: respirationSource,
-            confidence: respirationConfidence,
-            ...(respirationWarning && { warning: respirationWarning }),
+            average: _average(resp),
+            minimum: _minimum(resp),
+            source: !resp.length ? 'insufficient_data' : source === 'health_connect' ? 'health_connect_direct' : source === 'mock' ? 'mock_direct' : 'measured_direct',
+            // "measured" identifies provenance, not validated sensor accuracy.
+            confidence: !resp.length ? 'none' : source === 'mock' ? 'synthetic' : 'measured',
+            ...(!resp.length && { warning: 'No respiratory-rate measurements available' }),
         },
-        skinTemp: tempAnalysis,
-        spo2: {
-            average: avgSpo2,
-            minimum: spo2.length ? parseFloat(Math.min(...spo2.map((p) => p.value)).toFixed(1)) : null,
-            torpidFlag: torpor.torpidFlag,
-            torpidPeriods: torpor.periods,
-        },
+        skinTemp: { ...temperatureSummary, declinePeriods },
+        spo2: { average: _average(spo2), minimum: _minimum(spo2) },
         telemetryDiagnostics: {
-            sampleCounts: {
-                hr: hr.length, hrv: hrv.length, spo2: spo2.length,
-                resp: resp.length, temp: temp.length,
-            },
-            effectiveRates: {
-                hr:  computeEffectiveSampleRate(hr),
-                hrv: computeEffectiveSampleRate(hrv),
-            },
+            sampleCounts: Object.fromEntries(SERIES_KEYS.map((key) => [key, normalized[key].length])),
+            effectiveRates: { hr: computeEffectiveSampleRate(hr), hrv: computeEffectiveSampleRate(hrv) },
+            coverage: Object.fromEntries(SERIES_KEYS.map((key) => [key, _coverage(normalized[key], bounds, options)])),
+            sources: Object.fromEntries(SERIES_KEYS.map((key) => [key, _sources(normalized[key])])),
+            readStatus: { ...normalized.readStatus },
+            errors: { ...normalized.errors },
         },
         sessionQuality: null,
     };
-    insights.sessionQuality = classifySession(insights);
-    return insights;
+}
+
+/**
+ * Copy finite readings, normalize timestamps, sort/deduplicate by timestamp and
+ * retain provenance. Bounds and active intervals are inclusive-start/exclusive-end.
+ * Missing bounds leave that side unbounded; an explicit empty interval list
+ * means no active recording time. Input telemetry and arrays are never mutated.
+ */
+export function normalizeTelemetry(telemetry = {}, options = {}) {
+    const start = _timestampMs(options.startTimestamp);
+    const end = _timestampMs(options.endTimestamp);
+    const intervals = _activeIntervals(options);
+    const normalized = { ...telemetry };
+    for (const key of SERIES_KEYS) {
+        const points = (Array.isArray(telemetry?.[key]) ? telemetry[key] : [])
+            .filter((p) => p && Number.isFinite(p.value) && _timestampMs(p.timestamp) !== null)
+            .map((p) => ({ ...p, timestamp: new Date(_timestampMs(p.timestamp)).toISOString() }))
+            .filter((p) => {
+                const ms = Date.parse(p.timestamp);
+                return (start === null || ms >= start) && (end === null || ms < end)
+                    && (intervals === null || intervals.some((r) => ms >= r.start && ms < r.end));
+            })
+            .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+        normalized[key] = points.filter((p, i) => i === 0 || p.timestamp !== points[i - 1].timestamp);
+    }
+    return normalized;
 }
 
 /**
@@ -365,6 +332,90 @@ export function computeEffectiveSampleRate(series) {
 }
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
+
+function _timestampMs(value) {
+    if (typeof value !== 'string' && typeof value !== 'number') return null;
+    const ms = typeof value === 'number' ? value : Date.parse(value);
+    return Number.isFinite(ms) && Number.isFinite(new Date(ms).getTime()) ? ms : null;
+}
+
+function _activeIntervals(options) {
+    if (!Array.isArray(options.activeIntervals)) return null;
+    const ranges = options.activeIntervals.filter((r) => r && typeof r === 'object').map((r) => ({
+        start: _timestampMs(r.startTimestamp ?? r.start),
+        end: _timestampMs(r.endTimestamp ?? r.end),
+    })).filter((r) => r.start !== null && r.end !== null && r.end > r.start)
+        .sort((a, b) => a.start - b.start);
+    const merged = [];
+    for (const r of ranges) {
+        const previous = merged.at(-1);
+        if (previous && r.start <= previous.end) previous.end = Math.max(previous.end, r.end);
+        else merged.push({ ...r });
+    }
+    return merged;
+}
+
+function _sameActiveInterval(start, end, options) {
+    const intervals = _activeIntervals(options);
+    return intervals === null || intervals.some((r) => start >= r.start && end < r.end);
+}
+
+function _sameSource(a, b) {
+    return a && (a.sourceId ?? a.sourceName) === (b.sourceId ?? b.sourceName) && a.unit === b.unit;
+}
+
+function _average(series, decimals = 1) {
+    return series.length ? Number((series.reduce((sum, p) => sum + p.value, 0) / series.length).toFixed(decimals)) : null;
+}
+
+function _minimum(series) {
+    return series.length ? Number(series.reduce((min, p) => Math.min(min, p.value), Infinity).toFixed(1)) : null;
+}
+
+function _analysisBounds(telemetry, options) {
+    const starts = SERIES_KEYS.flatMap((key) => telemetry[key].length ? [Date.parse(telemetry[key][0].timestamp)] : []);
+    const ends = SERIES_KEYS.flatMap((key) => telemetry[key].length ? [Date.parse(telemetry[key].at(-1).timestamp)] : []);
+    return {
+        start: _timestampMs(options.startTimestamp) ?? (starts.length ? Math.min(...starts) : null),
+        end: _timestampMs(options.endTimestamp) ?? (ends.length ? Math.max(...ends) : null),
+    };
+}
+
+function _coverage(series, bounds, options) {
+    const times = series.map((p) => Date.parse(p.timestamp));
+    const intervals = _activeIntervals(options);
+    const activeMs = bounds.start === null || bounds.end === null ? 0 : intervals === null
+        ? Math.max(0, bounds.end - bounds.start)
+        : intervals.reduce((sum, r) => sum + Math.max(0, Math.min(r.end, bounds.end) - Math.max(r.start, bounds.start)), 0);
+    let observedMs = 0, maxGapMs = 0;
+    for (let i = 1; i < times.length; i++) {
+        const gap = times[i] - times[i - 1];
+        maxGapMs = Math.max(maxGapMs, gap);
+        if (gap <= MAX_OBSERVED_GAP_MS && _sameActiveInterval(times[i - 1], times[i], options)
+            && _sameSource(series[i - 1], series[i])) observedMs += gap;
+    }
+    return {
+        firstTimestamp: series[0]?.timestamp ?? null,
+        lastTimestamp: series.at(-1)?.timestamp ?? null,
+        maxGapSeconds: times.length > 1 ? maxGapMs / 1000 : null,
+        // Count of session-relative minute buckets containing readings, not duration.
+        sampledMinutes: new Set(times.map((t) => Math.floor((t - (bounds.start ?? t)) / 60_000))).size,
+        observedSeconds: observedMs / 1000,
+        activeSeconds: activeMs / 1000,
+        coveragePercent: activeMs ? Number((100 * observedMs / activeMs).toFixed(1)) : null,
+    };
+}
+
+function _sources(series) {
+    const sources = new Map();
+    for (const p of series) {
+        const metadata = Object.fromEntries(['sourceId', 'sourceName', 'unit'].filter((key) => p[key] !== undefined).map((key) => [key, p[key]]));
+        const key = JSON.stringify(metadata);
+        if (!sources.has(key)) sources.set(key, { ...metadata, sampleCount: 0 });
+        sources.get(key).sampleCount++;
+    }
+    return [...sources.values()];
+}
 
 /**
  * Linearly interpolate a sparse time-series to a uniform sample grid.
@@ -428,7 +479,7 @@ function _dominantRespFrequency(arr, start, end, sampleRate) {
     const freqRes = sampleRate / N;
 
     // Respiratory band: 0.15–0.4 Hz → 9–24 breaths/min
-    // (Allowing LO=0.05 to still catch deep meditation breathing)
+    // Include low-frequency synthetic fixtures down to 0.05 Hz.
     const RESP_LO = 0.05;
     const RESP_HI = 0.4;
     const kMin = Math.max(1, Math.ceil(RESP_LO / freqRes));
@@ -469,6 +520,7 @@ function _dominantRespFrequency(arr, start, end, sampleRate) {
             peakK = k;
         }
     }
+    if (maxP <= 1e-12) return 0;
 
     // Parabolic interpolation for sub-bin accuracy
     if (peakK > lo && peakK < hi && maxP > 0) {
@@ -486,7 +538,7 @@ function _dominantRespFrequency(arr, start, end, sampleRate) {
 }
 
 /**
- * Detect sustained temperature decline periods (proxy for friction / sympathetic arousal).
+ * Detect recorded sustained temperature declines, without inferring their cause.
  * A period requires each step to drop by ≥ DECLINE_THRESHOLD for ≥ minDurationMs total.
  */
 function _detectFrictionPeriods(tempSeries, minDurationMs = 120_000) {

@@ -77,10 +77,11 @@ describe('buildHistorySummary', () => {
     it('prefers settle time when available', () => {
         const summary = buildHistorySummary({
             duration: 1800,
-            insights: { settleTime: { seconds: 420 } },
+            telemetrySource: 'health_connect',
+            insights: { analysisVersion: 2, settleTime: { seconds: 420 } },
         });
 
-        expect(summary).toBe('Settled in 7m');
+        expect(summary).toBe('HR stable after 7m');
     });
 
     it('falls back to a neutral note when bio evidence is sparse', () => {

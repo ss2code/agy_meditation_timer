@@ -29,8 +29,10 @@
                     <div class="controls">
                         <button id="startBtn" class="btn primary">Start</button>
                         <button id="pauseBtn" class="btn secondary" disabled>Pause</button>
-                        <button id="resetBtn" class="btn secondary">Finish</button>
+                        <button id="resetBtn" class="btn secondary" disabled>Finish</button>
                     </div>
+                    <p class="timer-cue-help">Gongs every 15 minutes: 1–6 strikes, through 90 minutes.</p>
+                    <p id="timerStatus" role="status"></p>
 
                     <div class="dashboard">
                         <div class="summary-card">
@@ -59,6 +61,7 @@
                             </ul>
                         </div>
                     </div>
+                    <p id="healthStatus" class="measurement-help"></p>
                 </main>
             </div>
         </div>

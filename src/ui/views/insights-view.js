@@ -1,6 +1,7 @@
 // insights-view.js — Longitudinal stats: weekly/monthly, streak, 30-day bar chart
 
 import { formatDuration, getWeekStart, computeStreak, getLast30DaysData, getSessionReferenceDate } from '../../utils/date-helpers.js';
+import { ANALYSIS_VERSION } from '../../bio/bio-math-engine.js';
 import { createChart, barChartConfig, lineChartConfig } from '../components/chart-panel.js';
 
 let _storage = null;
@@ -18,7 +19,8 @@ export async function renderInsightsView() {
     if (_dailyChart) { _dailyChart.destroy(); _dailyChart = null; }
     if (_settleChart) { _settleChart.destroy(); _settleChart = null; }
 
-    const sessions = await _storage.getAllSessions();
+    const sessions = (await _storage.getAllSessions()).filter(s => s.telemetrySource !== 'demo');
+    const measuredStability = s => s.telemetrySource === 'health_connect' && s.insights?.analysisVersion === ANALYSIS_VERSION && s.insights?.settleTime?.seconds != null;
     const now = new Date();
     const weekStart = getWeekStart(now);
 
@@ -28,7 +30,7 @@ export async function renderInsightsView() {
     );
     const weekTotal = weekSessions.reduce((sum, s) => sum + s.duration, 0);
 
-    const weekWithSettle = weekSessions.filter((s) => s.insights?.settleTime?.seconds);
+    const weekWithSettle = weekSessions.filter(measuredStability);
     const avgSettleTime = weekWithSettle.length
         ? Math.round(weekWithSettle.reduce((sum, s) => sum + s.insights.settleTime.seconds, 0) / weekWithSettle.length)
         : null;
@@ -58,7 +60,7 @@ export async function renderInsightsView() {
         .sort((a, b) => new Date(a.x) - new Date(b.x));
 
     container.innerHTML = `
-        <div class="view-header"><h2 class="view-title">Insights</h2></div>
+        <div class="container container--full"><div class="view-header"><h2 class="view-title">Insights</h2></div>
 
         <div class="summary-card">
             <h3 class="card-heading">This Week</h3>
@@ -72,8 +74,8 @@ export async function renderInsightsView() {
                     <span class="stat-value">${formatDuration(weekTotal)}</span>
                 </div>
                 <div class="stat-item">
-                    <span class="stat-label">Avg Settle</span>
-                    <span class="stat-value">${avgSettleTime ? formatDuration(avgSettleTime) : '—'}</span>
+                    <span class="stat-label">HR Stability</span>
+                    <span class="stat-value">${avgSettleTime != null ? formatDuration(avgSettleTime) : '—'}</span>
                 </div>
                 <div class="stat-item stat-item--accent">
                     <span class="stat-label">Streak</span>
@@ -91,11 +93,11 @@ export async function renderInsightsView() {
 
         ${settleData.length >= 2 ? `
         <div class="summary-card">
-            <h3 class="card-heading">Settle Time Trend · 30 Days</h3>
+            <h3 class="card-heading">HR Stability Trend · 30 Days</h3>
             <div class="chart-canvas-wrap"><canvas id="settle-chart"></canvas></div>
         </div>
         ` : ''}
-    `;
+    </div>`;
 
     if (hasAnyData) {
         const canvas = container.querySelector('#daily-chart');
@@ -109,7 +111,7 @@ export async function renderInsightsView() {
         if (canvas) {
             _settleChart = await createChart(
                 canvas,
-                lineChartConfig('Settle (min)', settleData, { color: '#7E57C2', yLabel: 'min', fill: true })
+                lineChartConfig('HR stability (min)', settleData, { color: '#7E57C2', yLabel: 'min', fill: true })
             );
         }
     }

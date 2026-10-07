@@ -1,6 +1,6 @@
 {
   "name": "meditation-timer",
-  "version": "7.0.0",
+  "version": "10.0.0",
   "description": "Biofeedback meditation timer PWA",
   "type": "module",
   "scripts": {
@@ -8,7 +8,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "prebuild": "node scripts/generate-gong.mjs",
+    "build:validation": "npm run build -- --mode validation"
   },
   "keywords": [],
   "author": "",

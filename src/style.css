@@ -64,8 +64,8 @@ body {
 
 .view--active {
     display: flex;
-    justify-content: center;
-    align-items: flex-start;
+    justify-content: flex-start;
+    align-items: stretch;
 }
 
 /* ── Container ───────────────────────────────────────────── */
@@ -1001,3 +1001,19 @@ header h1 {
         padding: 0.25rem 0;
     }
 }
+
+/* Simple record screens and accessible controls. */
+.btn-text { border: 0; background: transparent; color: #2e6b60; cursor: pointer; font: inherit; font-size: .85rem; padding: .6rem .4rem; text-decoration: underline; text-underline-offset: .18em; }
+.btn-text:disabled { opacity: .5; cursor: wait; }
+.history-backup-controls { display:flex; gap:1rem; justify-content:space-between; }
+.backup-status, .measurement-help, .measurement-coverage, .timer-cue-help { color:var(--text-secondary); font-size:.78rem; line-height:1.5; margin:.6rem 0; }
+.history-item__button { width:100%; padding:0; background:transparent; border:0; color:inherit; font:inherit; text-align:left; cursor:pointer; }
+.history-item__journal { width:100%; }
+:focus-visible { outline:2px solid #2e6b60; outline-offset:3px; }
+.timer-running .dashboard, .timer-running #healthStatus { display:none; }
+.reflection-form { text-align:left; }
+.reflection-form label { display:block; margin:.6rem 0 .3rem; font-size:.85rem; }
+.reflection-form select, .reflection-form textarea { width:100%; border:1px solid #c7d8d4; border-radius:8px; background:#fff; color:var(--text-primary); padding:.55rem; font:inherit; }
+.optional-label { font-weight:400; font-size:.75rem; color:var(--text-secondary); }
+#reflectionStatus { font-size:.8rem; margin-left:.6rem; }
+#gongLog { white-space:pre-wrap; max-height:180px; overflow:auto; font-size:.65rem; }

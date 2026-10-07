@@ -234,10 +234,10 @@ describe('wall-clock timer', () => {
         expect(() => timer.handleVisibilityHidden()).not.toThrow();
     });
 
-    it('finishTimer resets all state for a fresh session', () => {
+    it('finishTimer resets all state for a fresh session', async () => {
         timer.startTimer();
         advanceWallClock(30_000);
-        timer.finishTimer();
+        await timer.finishTimer();
 
         expect(timer.elapsedTime).toBe(0);
         expect(timer.sessionStartTimestamp).toBeNull();

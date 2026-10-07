@@ -138,7 +138,7 @@ export function lineChartConfig(label, data, opts = {}) {
                 borderWidth: 2,
                 pointRadius: 0,
                 tension: 0.3,
-                spanGaps: true,
+                spanGaps: false,
             }],
         },
         options: {
@@ -226,7 +226,7 @@ export function annotatedLineChartConfig(label, data, annotations = [], opts = {
                 borderWidth: 2,
                 pointRadius: 0,
                 tension: 0.3,
-                spanGaps: true,
+                spanGaps: false,
             }],
         },
         options: {

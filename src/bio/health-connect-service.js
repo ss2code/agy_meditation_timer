@@ -3,6 +3,7 @@
 // All methods return graceful defaults when called on web (non-native).
 
 import { Health } from '@capgo/capacitor-health';
+import { normalizeTelemetry } from './bio-math-engine.js';
 
 const HC_READ_TYPES  = ['heartRate', 'heartRateVariability', 'oxygenSaturation', 'respiratoryRate'];
 const HC_WRITE_TYPES = ['heartRate', 'oxygenSaturation', 'respiratoryRate'];
@@ -15,7 +16,11 @@ export async function checkAvailability() {
     try {
         const result = await Health.isAvailable();
         console.log('[HC] isAvailable:', JSON.stringify(result));
-        return result.available ? 'available' : 'notInstalled';
+        if (result.available) return 'available';
+        const reason = String(result.reason ?? '').toLowerCase();
+        if (result.platform === 'web' || reason.includes('notsupported')
+            || reason.includes('unavailable on this device') || reason.includes('not supported')) return 'notSupported';
+        return 'notInstalled';
     } catch (err) {
         console.error('[HC] isAvailable error:', err);
         return 'notSupported';
@@ -23,8 +28,8 @@ export async function checkAvailability() {
 }
 
 /**
- * Request read + write permissions (write needed for dev-panel seeding).
- * On production, only read types are needed; write types are harmless extras.
+ * Request read + write permissions exclusively for explicit dev-panel seeding.
+ * Production acquisition uses requestPermissions, which requests reads only.
  * @returns {Promise<{ granted: boolean, missing: string[] }>}
  */
 export async function requestReadWritePermissions() {
@@ -157,13 +162,23 @@ export async function checkPermissions() {
  *   spo2: Array<{timestamp: string, value: number}>,
  *   resp: Array<{timestamp: string, value: number}>,
  *   temp: Array<{timestamp: string, value: number}>,
- *   source: 'health_connect'
+ *   source: 'health_connect',
+ *   hrvMetric: 'rmssd',
+ *   readStatus: Object<string, 'available'|'empty'|'error'|'unsupported'>,
+ *   errors: Object<string, string>
  * }>}
  */
 export async function querySession(startTimestamp, endTimestamp) {
+    const startMs = new Date(startTimestamp).getTime();
+    const endMs = new Date(endTimestamp).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        throw new Error('Invalid session window');
+    }
     const durationMins = ((new Date(endTimestamp) - new Date(startTimestamp)) / 60000).toFixed(1);
     console.log(`[HC] querySession window: ${startTimestamp} → ${endTimestamp} (${durationMins} min)`);
-    const opts = { startDate: startTimestamp, endDate: endTimestamp, ascending: true, limit: 2000 };
+    // The installed Android plugin paginates all records internally for limit=0.
+    // HR records contain many individual samples; a fixed cap truncates sessions.
+    const opts = { startDate: startTimestamp, endDate: endTimestamp, ascending: true, limit: 0 };
 
     const [hrResult, hrvResult, spo2Result, respResult] = await Promise.allSettled([
         Health.readSamples({ ...opts, dataType: 'heartRate' }),
@@ -182,20 +197,41 @@ export async function querySession(startTimestamp, endTimestamp) {
         }
     }
 
+    const samplesFor = (result) => Array.isArray(result.value) ? result.value : result.value?.samples;
     const toSeries = (result) => {
         if (result.status !== 'fulfilled') return [];
         // Handle both { samples: [...] } and direct array responses
-        const samples = result.value?.samples ?? result.value ?? [];
+        const samples = samplesFor(result);
         if (!Array.isArray(samples)) return [];
-        return samples.map((s) => ({ timestamp: s.startDate, value: s.value }));
+        return samples.filter((s) => s && typeof s === 'object').map((s) => ({
+            timestamp: s.startDate, value: s.value,
+            ...Object.fromEntries(['sourceId', 'sourceName', 'unit', 'platformId']
+                .filter((key) => s[key] !== undefined).map((key) => [key, s[key]])),
+        }));
     };
 
-    return {
+    const telemetry = normalizeTelemetry({
         hr:   toSeries(hrResult),
         hrv:  toSeries(hrvResult),   // RMSSD ms (sparse, ~1 per 5 min)
         spo2: toSeries(spo2Result),
-        resp: toSeries(respResult),  // direct br/min from HC (preferred over derived)
+        resp: toSeries(respResult),  // measured respiratory rate, never inferred from HR/HRV
         temp: [],                    // skin temperature not exposed by this HC plugin
         source: 'health_connect',
-    };
+        hrvMetric: 'rmssd',
+    }, { startTimestamp, endTimestamp });
+    const results = { hr: hrResult, hrv: hrvResult, spo2: spo2Result, resp: respResult };
+    telemetry.readStatus = { temp: 'unsupported' };
+    telemetry.errors = {};
+    for (const [key, result] of Object.entries(results)) {
+        if (result.status === 'rejected') {
+            telemetry.readStatus[key] = 'error';
+            telemetry.errors[key] = result.reason?.message ?? String(result.reason);
+        } else if (!Array.isArray(samplesFor(result))) {
+            telemetry.readStatus[key] = 'error';
+            telemetry.errors[key] = 'Invalid samples response';
+        } else {
+            telemetry.readStatus[key] = telemetry[key].length ? 'available' : 'empty';
+        }
+    }
+    return telemetry;
 }

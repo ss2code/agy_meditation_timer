@@ -9,12 +9,131 @@ import {
     classifySession,
     analyzeSession,
     computeEffectiveSampleRate,
+    normalizeTelemetry,
+    ANALYSIS_VERSION,
 } from './bio-math-engine.js';
 import { generateMockTelemetry } from './mock-data.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 const BASE_MS = new Date('2026-03-06T08:00:00Z').getTime();
+const timestamp = (seconds) => new Date(BASE_MS + seconds * 1000).toISOString();
+const point = (seconds, value) => ({ timestamp: timestamp(seconds), value });
+
+describe('measurement contract regressions', () => {
+    it.each([[[40]], [[40, 40]], [[30, 50]]])('summarizes RMSSD readings directly: %j', (values) => {
+        const insights = analyzeSession({ source: 'health_connect', hrv: values.map((value, i) => point(i * 30, value)) });
+        expect(insights.avgHRV).toBe(40);
+        expect(insights.hrvMetric).toBe('rmssd');
+        expect(insights.analysisVersion).toBe(ANALYSIS_VERSION);
+    });
+
+    it.each([
+        ['flat', makeSeries(180, 1, () => 65)],
+        ['sparse', makeSeries(180, 30, () => 65)],
+        ['noisy', makeSeries(180, 1, (t) => 65 + Math.sin(t * 2.89) * 5 + Math.cos(t * 1.27) * 5)],
+    ])('reports no respiration for %s HR without breathing measurements', (_name, hr) => {
+        const insights = analyzeSession({ source: 'health_connect', hr });
+        expect(insights.respirationRate.average).toBeNull();
+        expect(insights.respirationRate.minimum).toBeNull();
+        expect(insights.respirationRate).not.toHaveProperty('breathlessTotalSeconds');
+        expect(insights.sessionQuality).toBeNull();
+    });
+
+    it('rejects a sparse 60-second settle window', () => {
+        expect(calculateSettleTime([point(0, 80), point(30, 60), point(90, 60)])).toBeNull();
+    });
+
+    it('rejects a stable truncated tail shorter than 60 observed seconds', () => {
+        const hr = makeSeries(90, 5, (t) => t < 60 ? 80 : 60);
+        expect(calculateSettleTime(hr)).toBeNull();
+    });
+
+    it('does not start a settle window inside the warm-up period', () => {
+        expect(calculateSettleTime(makeSeries(120, 5, () => 60))?.seconds).toBe(30);
+    });
+
+    it('anchors settle seconds to the actual session start when the first HR reading is late', () => {
+        const hr = makeSeries(120, 5, () => 60).filter((p) => new Date(p.timestamp).getTime() >= BASE_MS + 60_000);
+        expect(calculateSettleTime(hr, { startTimestamp: timestamp(0), endTimestamp: timestamp(121) })?.seconds).toBe(60);
+    });
+
+    it('excludes paused samples from averages and breaks settle windows across even short pauses', () => {
+        const activeIntervals = [
+            { startTimestamp: timestamp(0), endTimestamp: timestamp(60) },
+            { startTimestamp: timestamp(70), endTimestamp: timestamp(121) },
+        ];
+        const insights = analyzeSession({ hr: makeSeries(120, 5, (t) => t >= 60 && t < 70 ? 200 : 60) }, {
+            startTimestamp: timestamp(0), endTimestamp: timestamp(121), activeIntervals,
+        });
+        expect(insights.avgHR).toBe(60);
+        expect(insights.settleTime).toBeNull();
+    });
+
+    it('normalizes immutably, clips the exact window, sorts and deduplicates valid points', () => {
+        const hr = Object.freeze([
+            Object.freeze(point(90, 100)), Object.freeze(point(30, 60)), Object.freeze(point(0, 200)),
+            Object.freeze(point(30, 60)), Object.freeze(point(60, 70)),
+            Object.freeze({ timestamp: 'invalid', value: 80 }), Object.freeze(point(45, Infinity)),
+            Object.freeze({ timestamp: timestamp(45), value: '70' }),
+        ]);
+        const telemetry = Object.freeze({ hr, source: 'health_connect' });
+        const opts = { startTimestamp: timestamp(10), endTimestamp: timestamp(90) };
+        expect(normalizeTelemetry(telemetry, opts).hr).toEqual([point(30, 60), point(60, 70)]);
+        expect(analyzeSession(telemetry, opts).avgHR).toBe(65);
+        expect(hr).toHaveLength(8);
+    });
+
+    it('reports observed HR support and source metadata without treating a wide span as coverage', () => {
+        const hr = [30, 40, 50, 200, 210].map((t) => ({ ...point(t, 65), sourceId: 'watch.app', sourceName: 'Watch', unit: 'bpm' }));
+        const insights = analyzeSession({ source: 'health_connect', hr }, {
+            startTimestamp: timestamp(0), endTimestamp: timestamp(240),
+        });
+        expect(insights.telemetryDiagnostics.coverage.hr).toMatchObject({
+            firstTimestamp: timestamp(30), lastTimestamp: timestamp(210), maxGapSeconds: 150,
+            sampledMinutes: 2, observedSeconds: 30, activeSeconds: 240, coveragePercent: 12.5,
+        });
+        expect(insights.telemetryDiagnostics.sources.hr).toEqual([{ sourceId: 'watch.app', sourceName: 'Watch', unit: 'bpm', sampleCount: 5 }]);
+    });
+
+    it('keeps raw synthetic RR separate from precomputed RMSSD summaries', () => {
+        const telemetry = generateMockTelemetry(BASE_MS, 120);
+        expect(telemetry.hrv).toEqual([]);
+        expect(telemetry.rr.length).toBeGreaterThan(0);
+        const insights = analyzeSession(telemetry);
+        expect(insights.telemetrySource).toBe('mock');
+        expect(insights.hrvMetric).toBe('synthetic_rr_rmssd');
+        expect(insights.sessionQuality).toBeNull();
+    });
+
+    it('returns no spectral estimate for a flat synthetic signal', () => {
+        expect(extractRespirationFromHR(makeSeries(180, 1, () => 65))).toEqual([]);
+    });
+
+    it('does not join a settle run recorded by different sources', () => {
+        const hr = makeSeries(120, 5, () => 60).map((p, i) => ({ ...p, sourceId: i <= 12 ? 'watch.one' : 'watch.two' }));
+        expect(calculateSettleTime(hr)).toBeNull();
+    });
+
+    it('describes temperature declines without an arousal interpretation', () => {
+        const insights = analyzeSession({ source: 'mock', temp: makeSeries(180, 30, (t) => 34 - t * 0.002) });
+        expect(insights.skinTemp).not.toHaveProperty('frictionPeriods');
+        expect(insights.skinTemp.declinePeriods).toHaveLength(1);
+    });
+
+    it('does not mislabel legacy mock HRV arrays of unknown metric as measured RMSSD', () => {
+        const insights = analyzeSession({ source: 'mock', hrv: [point(0, 900), point(1, 950)] });
+        expect(insights.avgHRV).toBeNull();
+        expect(insights.hrvMetric).toBe('unknown');
+    });
+
+    it('ignores out-of-range numeric dates and malformed active intervals', () => {
+        const telemetry = { hr: [point(30, 60), { timestamp: Number.MAX_VALUE, value: 65 }] };
+        expect(normalizeTelemetry(telemetry, {
+            activeIntervals: [null, { startTimestamp: timestamp(0), endTimestamp: timestamp(60) }],
+        }).hr).toEqual([point(30, 60)]);
+    });
+});
 
 /** Build a deterministic time-series with no random noise. */
 function makeSeries(durationSecs, intervalSecs, valueFn) {
@@ -420,7 +539,7 @@ describe('extractRespirationFromHR', () => {
 // ─── analyzeSession (integration) ────────────────────────────────────────────
 
 describe('analyzeSession integration', () => {
-    it('classifies DEEP profile as deep_absorption', () => {
+    it('summarizes declining HR without inferring meditation state', () => {
         const telemetry = {
             // HR: smooth decline 75→58 by t=600, flat thereafter
             hr:   makeSeries(2700, 5,  (t) => t < 600 ? 75 - (t / 600) * 17 : 58),
@@ -432,15 +551,15 @@ describe('analyzeSession integration', () => {
             spo2: makeSeries(2700, 60, () => 97.5),
         };
         const insights = analyzeSession(telemetry);
-        expect(insights.sessionQuality).toBe('deep_absorption');
+        expect(insights.sessionQuality).toBeNull();
         expect(insights.settleTime).not.toBeNull();
         expect(insights.settleTime.seconds).toBeGreaterThanOrEqual(480);
         expect(insights.skinTemp.trend).toBe('rising');
-        expect(insights.respirationRate.breathlessPeriodsCount).toBeGreaterThan(0);
-        expect(insights.spo2.torpidFlag).toBe(false);
+        expect(insights.respirationRate.average).toBeNull();
+        expect(insights.spo2).not.toHaveProperty('torpidFlag');
     });
 
-    it('classifies SOMNOLENT profile as somnolent', () => {
+    it('does not diagnose somnolence from declining oxygen readings', () => {
         const telemetry = {
             hr:   makeSeries(2700, 5,  (t) => 70 - (t / 2700) * 15),
             // HRV: pure 3 bpm RSA (period 20 s)
@@ -452,11 +571,11 @@ describe('analyzeSession integration', () => {
             ),
         };
         const insights = analyzeSession(telemetry);
-        expect(insights.sessionQuality).toBe('somnolent');
-        expect(insights.spo2.torpidFlag).toBe(true);
+        expect(insights.sessionQuality).toBeNull();
+        expect(insights.spo2).not.toHaveProperty('torpidFlag');
     });
 
-    it('classifies RESTLESS profile as restless', () => {
+    it('does not infer restlessness from oscillating HR', () => {
         const telemetry = {
             // HR: wide oscillation, never settles
             hr:   makeSeries(2700, 5,  (t) => 78 + Math.sin(t * 0.1) * 7),
@@ -467,23 +586,22 @@ describe('analyzeSession integration', () => {
             spo2: makeSeries(2700, 60, () => 97),
         };
         const insights = analyzeSession(telemetry);
-        expect(insights.sessionQuality).toBe('restless');
+        expect(insights.sessionQuality).toBeNull();
         expect(insights.settleTime).toBeNull();
     });
 
     it('handles empty telemetry gracefully', () => {
         const insights = analyzeSession({ hr: [], hrv: [], temp: [], spo2: [] });
-        expect(insights.sessionQuality).toBe('restless');
+        expect(insights.sessionQuality).toBeNull();
         expect(insights.avgHR).toBeNull();
         expect(insights.avgHRV).toBeNull();
-        expect(insights.spo2.torpidFlag).toBe(false);
+        expect(insights.spo2).not.toHaveProperty('torpidFlag');
     });
 
-    it('falls back to extractRespirationFromHR when hrv is absent (Health Connect path)', () => {
-        // Only HR data — no HRV. Should still compute respiration via HR RSA.
+    it('leaves respiration unavailable when no breathing measurements exist', () => {
         const hr = makeSeries(2700, 1, (t) => 65 + Math.sin((2 * Math.PI * t) / 12) * 5);
         const insights = analyzeSession({ hr, hrv: [], temp: [], spo2: [] });
-        expect(insights.respirationRate.average).toBeGreaterThan(0);
+        expect(insights.respirationRate.average).toBeNull();
     });
 
     it('uses resp field directly when provided (Health Connect respiratory rate)', () => {
@@ -494,7 +612,7 @@ describe('analyzeSession integration', () => {
         expect(insights.respirationRate.average).toBeCloseTo(5.5, 1);
     });
 
-    it('includes torpidPeriods in spo2 insights', () => {
+    it('omits torpor interpretations from oxygen summaries', () => {
         const telemetry = {
             hr:   makeSeries(2700, 5,  (t) => 70 - (t / 2700) * 15),
             hrv:  makeSeries(2700, 1,  (t) => 900 + Math.sin((2 * Math.PI * t) / 20) * 50),
@@ -504,10 +622,7 @@ describe('analyzeSession integration', () => {
             ),
         };
         const insights = analyzeSession(telemetry);
-        expect(Array.isArray(insights.spo2.torpidPeriods)).toBe(true);
-        if (insights.spo2.torpidFlag) {
-            expect(insights.spo2.torpidPeriods.length).toBeGreaterThan(0);
-        }
+        expect(insights.spo2).not.toHaveProperty('torpidPeriods');
     });
 });
 
@@ -567,19 +682,19 @@ describe('analyzeSession metadata', () => {
             spo2: [],
         };
         const insights = analyzeSession(telemetry);
-        expect(insights.respirationRate.source).toBe('rsa_hr');
-        expect(insights.respirationRate.confidence).toBe('low');
+        expect(insights.respirationRate.source).toBe('insufficient_data');
+        expect(insights.respirationRate.confidence).toBe('none');
     });
 
     it('sets source to health_connect_direct when resp provided', () => {
         const hr   = makeSeries(2700, 5, (t) => 65);
         const resp = makeSeries(2700, 60, () => 5.5);
-        const insights = analyzeSession({ hr, hrv: [], temp: [], spo2: [], resp });
+        const insights = analyzeSession({ hr, hrv: [], temp: [], spo2: [], resp, source: 'health_connect' });
         expect(insights.respirationRate.source).toBe('health_connect_direct');
-        expect(insights.respirationRate.confidence).toBe('high');
+        expect(insights.respirationRate.confidence).toBe('measured');
     });
 
-    it('sets source to rsa_hrv when dense HRV data available', () => {
+    it('does not derive respiration from dense precomputed HRV readings', () => {
         const telemetry = {
             hr:   makeSeries(2700, 5,  (t) => 65),
             hrv:  makeSeries(2700, 1,  (t) => 950 + Math.sin((2 * Math.PI * t) / 12) * 80),
@@ -587,8 +702,8 @@ describe('analyzeSession metadata', () => {
             spo2: [],
         };
         const insights = analyzeSession(telemetry);
-        expect(insights.respirationRate.source).toBe('rsa_hrv');
-        expect(insights.respirationRate.confidence).toBe('medium');
+        expect(insights.respirationRate.source).toBe('insufficient_data');
+        expect(insights.respirationRate.confidence).toBe('none');
     });
 
     it('includes telemetryDiagnostics with sample counts and rates', () => {
@@ -606,7 +721,7 @@ describe('analyzeSession metadata', () => {
         expect(insights.telemetryDiagnostics.effectiveRates.hrv).toBeCloseTo(1.0, 1);
     });
 
-    it('sets insufficient_data and warning when sparse HR cannot produce RSA', () => {
+    it('explains that measured respiration is unavailable for HR-only sessions', () => {
         // 5s intervals = too sparse for RSA under new rules
         const telemetry = {
             hr:   makeSeries(2700, 5, (t) => 65 + Math.sin((2 * Math.PI * t) / 12) * 5),
@@ -616,8 +731,8 @@ describe('analyzeSession metadata', () => {
         };
         const insights = analyzeSession(telemetry);
         expect(insights.respirationRate.source).toBe('insufficient_data');
-        expect(insights.respirationRate.confidence).toBe('low');
-        expect(insights.respirationRate.warning).toBe('Insufficient sampling rate for accurate respiration detection');
+        expect(insights.respirationRate.confidence).toBe('none');
+        expect(insights.respirationRate.warning).toBe('No respiratory-rate measurements available');
     });
 });
 
@@ -682,10 +797,10 @@ describe('generateMockTelemetry', () => {
         }
     });
 
-    it('produces valid 45-min deep session matching original profile behavior', () => {
+    it('marks synthetic profiles without meditation-state claims', () => {
         const tel = generateMockTelemetry(BASE_MS, 2700, 'deep');
         const insights = analyzeSession(tel);
-        expect(insights.sessionQuality).toBe('deep_absorption');
+        expect(insights.sessionQuality).toBeNull();
         expect(insights.settleTime).not.toBeNull();
     });
 });

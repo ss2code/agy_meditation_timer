@@ -4,6 +4,9 @@ export class Gong {
     constructor() {
         this.ctx = null;
         this.buffer = null;
+        this.onStrikeScheduled = null;
+        this.sources = new Set();
+        this.playGeneration = 0;
     }
 
     init() {
@@ -11,7 +14,7 @@ export class Gong {
             this.ctx = new (window.AudioContext || window.webkitAudioContext)();
             this._createGongBuffer();
         } else if (this.ctx.state === 'suspended') {
-            this.ctx.resume();
+            this.ctx.resume().catch(err => console.warn('[gong] Resume failed',err));
         }
     }
 
@@ -69,6 +72,16 @@ export class Gong {
         filter.connect(gain);
         gain.connect(this.ctx.destination);
         source.start(time);
+        this.sources.add(source);
+        source.onended = () => this.sources.delete(source);
+        console.log(`[gong] AUDIO_STRIKE start=${time.toFixed(3)}`);
+        this.onStrikeScheduled?.(time);
+    }
+
+    stop() {
+        this.playGeneration++;
+        for (const source of this.sources) { try { source.stop(); } catch (_) {} }
+        this.sources.clear();
     }
 
     /**
@@ -78,6 +91,7 @@ export class Gong {
      * @param {number} times
      */
     async play(times = 1) {
+        const generation=this.playGeneration;
         this.init();
         if (this.ctx.state !== 'running') {
             try {
@@ -87,6 +101,7 @@ export class Gong {
                 return;
             }
         }
+        if(generation!==this.playGeneration) return;
         const now = this.ctx.currentTime;
         for (let i = 0; i < times; i++) {
             this._playOnce(now + i * 7.0);

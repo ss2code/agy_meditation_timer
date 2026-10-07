@@ -3,6 +3,7 @@
 // Telemetry stored per-session under separate keys to avoid one huge blob.
 
 import { DataStorageInterface } from './storage-interface.js';
+import { getSessionReferenceDate } from '../utils/date-helpers.js';
 
 const SESSIONS_KEY = 'meditation_sessions_v2';
 const MAX_SESSIONS = 250;
@@ -34,12 +35,12 @@ export class LocalStorageAdapter extends DataStorageInterface {
         if (idx >= 0) {
             this._cache[idx] = session;
         } else {
-            this._cache.unshift(session);
-            if (this._cache.length > MAX_SESSIONS) {
-                this._cache.length = MAX_SESSIONS;
-            }
+            this._cache.push(session);
         }
+        this._cache.sort((a, b) => getSessionReferenceDate(b).getTime() - getSessionReferenceDate(a).getTime());
+        const evicted = this._cache.splice(MAX_SESSIONS);
         this._persist();
+        evicted.forEach((record) => localStorage.removeItem(`meditation_telemetry_${record.id}`));
     }
 
     async getSession(sessionId) {

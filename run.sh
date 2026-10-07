@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh — prj_meditation_tmr dispatcher (Capacitor PWA + Android wrapper)
-set -uo pipefail
+set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$PROJECT_ROOT"
@@ -15,6 +15,7 @@ prj_meditation_tmr — Meditation Timer (Vite PWA + Capacitor Android wrapper)
 Usage:
   ./run.sh                       Full flow: build web + APK + install + launch on AVD
   ./run.sh --skip-build          Re-install existing APK without rebuilding
+  ./run.sh --validation          Build emulator diagnostics (accelerated gong check)
   ./run.sh --stop                Shut down emulator + clean per-project Gradle cache
   ./run.sh --dev                 Vite dev server on http://localhost:5173
   ./run.sh --test                Vitest suite (npm test)
@@ -27,7 +28,16 @@ Notes:
 EOF
 }
 
+if [[ -z "${ANDROID_HOME:-}" && -f "$PROJECT_ROOT/android/local.properties" ]]; then
+  ANDROID_HOME=$(awk -F= '/^sdk.dir=/ {print $2}' "$PROJECT_ROOT/android/local.properties" | head -1)
+fi
 ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+# Prefer a project-managed JDK, then Android Studio's bundled runtime.
+if [[ -z "${JAVA_HOME:-}" ]]; then
+  for candidate in "$PROJECT_ROOT"/.jdk21/*/Contents/Home "/Applications/Android Studio.app/Contents/jbr/Contents/Home"; do
+    if [[ -x "$candidate/bin/java" ]]; then export JAVA_HOME="$candidate"; break; fi
+  done
+fi
 ADB="$ANDROID_HOME/platform-tools/adb"
 EMULATOR="$ANDROID_HOME/emulator/emulator"
 AVD_NAME="Meditation_Phone"
@@ -44,8 +54,7 @@ cmd_stop() {
   echo -e "${CYAN}[run]${RESET} Shutting down …"
   if "$ADB" devices 2>/dev/null | grep -q "^emulator"; then
     info "Stopping Android emulator …"
-    "$ADB" emu kill 2>/dev/null || true
-    sleep 2
+    while IFS= read -r serial; do "$ADB" -s "$serial" emu kill 2>/dev/null || true; done < <("$ADB" devices | awk '/^emulator/ {print $1}')
     success "Emulator stopped"
   else
     skip "Emulator not running"
@@ -59,9 +68,11 @@ cmd_stop() {
 
 cmd_full_flow() {
   local SKIP_BUILD=false
+  local BUILD_MODE=production
   for arg in "$@"; do
     case "$arg" in
       --skip-build) SKIP_BUILD=true ;;
+      --validation) BUILD_MODE=validation ;;
       *) echo "Unknown argument: $arg"; exit 1 ;;
     esac
   done
@@ -71,7 +82,7 @@ cmd_full_flow() {
     skip "Android emulator already running"
   else
     info "Booting AVD '$AVD_NAME' …"
-    "$EMULATOR" -avd "$AVD_NAME" -no-snapshot-load &
+    nohup "$EMULATOR" -avd "$AVD_NAME" -no-snapshot-load > /tmp/meditation-emulator.log 2>&1 &
     info "Waiting for emulator …"
     "$ADB" wait-for-device
     until [[ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; do
@@ -89,10 +100,10 @@ cmd_full_flow() {
   # ── 2. Build web + Capacitor sync ──
   if [ "$SKIP_BUILD" = false ]; then
     info "Building web sources with Vite …"
-    npm run build
+    npm run build -- --mode "$BUILD_MODE"
     success "www/ is up to date"
     info "Syncing Capacitor …"
-    npx cap sync android 2>&1 | grep -E "✔|error|warn" || true
+    npx cap sync android
   fi
 
   # ── 3. APK ──
@@ -104,7 +115,7 @@ cmd_full_flow() {
     cd "$PROJECT_ROOT/android"
     GRADLE_USER_HOME="$GRADLE_HOME_DIR" \
       ./gradlew assembleDebug --no-daemon --project-cache-dir=/tmp/gradle-project-cache \
-      --quiet 2>&1 | tail -5
+      --quiet
     success "APK built → $APK"
     cd "$PROJECT_ROOT"
   fi
@@ -113,8 +124,7 @@ cmd_full_flow() {
   "$ADB" -s "$EMULATOR_SERIAL" shell am force-stop "$APP_ID" 2>/dev/null || true
   info "Installing APK …"
   "$ADB" -s "$EMULATOR_SERIAL" install -r "$APK" 2>&1 | grep -v "^$"
-  info "Clearing app data (WebView SW cache) …"
-  "$ADB" -s "$EMULATOR_SERIAL" shell pm clear "$APP_ID" 2>/dev/null || true
+  info "Preserving session history and active timer …"
   info "Launching $APP_ID …"
   "$ADB" -s "$EMULATOR_SERIAL" shell am start -n "$APP_ID/.MainActivity"
   success "App launched on '$AVD_NAME'"
@@ -159,10 +169,11 @@ cmd_regression() {
   else
     export ANDROID_HOME="$sdk_dir" ANDROID_SDK_ROOT="$sdk_dir"
     echo "[regression] gradle assembleDebug (no emulator)..."
-    ( cd "$PROJECT_ROOT/android" \
+    if ( cd "$PROJECT_ROOT/android" \
         && GRADLE_USER_HOME="$GRADLE_HOME_DIR" \
-           ./gradlew assembleDebug --no-daemon --project-cache-dir=/tmp/gradle-project-cache --quiet )
-    if [[ $? -eq 0 ]]; then steps+=("assembleDebug:PASS"); else steps+=("assembleDebug:FAIL"); fail=1; fi
+           ./gradlew assembleDebug --no-daemon --project-cache-dir=/tmp/gradle-project-cache --quiet ); then
+      steps+=("assembleDebug:PASS")
+    else steps+=("assembleDebug:FAIL"); fail=1; fi
   fi
 
   local dur=$(( $(date +%s) - start ))

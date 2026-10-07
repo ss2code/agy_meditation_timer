@@ -1,147 +1,78 @@
 # Meditation Timer
-**Doc Status:** Current Reference
 
+Version **10.0**. A simple Vite PWA with a Capacitor Android wrapper: timer, gong cues, local history, optional reflection, and measured watch evidence.
 
-Meditation Timer is a Vite-based PWA wrapped with Capacitor for Android/iOS. It provides a distraction-free timer, gong cues, local session history, and post-session bio insights from Health Connect (with mock fallback when watch data is unavailable).
+## Run and test
 
-## Features
-
-- Wall-clock meditation timer (`Date.now()`-based) resilient to background throttling
-- Gong engine via Web Audio (`src/timer/gong.js`)
-- Background gong scheduling on Android via local notifications (`src/timer/background-gong.js`)
-- Foreground service while timer runs to improve long-session reliability on aggressive OEM battery managers
-- Session history + weekly/monthly insights
-- Session Note summary with supporting watch evidence charts
-- Health Connect integration (HR required; HRV/SpO2/respiratory data optional)
-- Dev-only panel for bio simulation, gong diagnostics, and Health Connect seed/query testing
-
-## Running the App
+Web/emulator npm commands require Node.js and npm/npx on your shell's `PATH`. Phone deployment uses the existing project CLIs directly, so npm/npx are unnecessary when `node_modules` is already installed. It finds Node.js 22+ on PATH or uses the existing bundled Codex runtime; `MEDITATION_NODE` can specify another Node executable. Installing an already-built APK with `--skip-build` does not require Node.
 
 ```bash
-npm run dev
-```
-
-Opens Vite dev server at `http://localhost:5173`.
-
-### Production Preview
-
-```bash
+npm run dev              # http://localhost:5173
+npm test                 # Vitest regression suite
 npm run build
-npm run preview
+npm run preview          # http://localhost:4173
+./run.sh                 # Build, install and launch on Android emulator
+./test-emulator.sh        # Accelerated timer + native notification integration tests
+./run.sh --stop           # Stop emulator
 ```
 
-Builds `www/` and serves preview at `http://localhost:4173`.
+`test-emulator.sh` explicitly targets an emulator. It builds a validation APK, grants that test app notification/exact-alarm access, verifies the actual APK's one-through-six strike sounds, checks every 15-minute alarm boundary through 90 minutes using accelerated elapsed time, and checks a two-strike cue while the app is backgrounded. It takes about four minutes to check all six boundaries while letting each sound finish. Test-only APIs are excluded from production builds. The native test result is written to `android/app/build/outputs/gong-validation-result.txt`.
 
-## Testing
+## Update your Android phone
 
-```bash
-npm test
-```
-
-Current suite: **151 tests** (Vitest).
-
-## Android Workflows
-
-### Emulator
-
-```bash
-./run.sh
-./run.sh --skip-build
-./run.sh --stop
-```
-
-`run.sh` handles web build, Capacitor sync, Gradle debug build, install, and launch. It targets a running emulator serial explicitly to avoid multi-device `adb` conflicts.
-
-### Physical Device
+1. Connect the phone to the Mac with USB. Unlock it, enable USB debugging in Developer options, and accept the USB debugging prompt.
+2. From this project directory, run:
 
 ```bash
 ./deploy-phone.sh
-./deploy-phone.sh --skip-build
 ```
 
-Builds/deploys to a connected physical device and prompts for device selection if needed.
+The script builds the production web bundle, syncs Capacitor, builds the APK, installs it with `adb install -r`, and opens the app. **It preserves history and the active timer.** It no longer clears app data. If several devices are connected, select the physical phone. If Samsung blocks USB installation, check its Auto Blocker setting.
 
-## Health Connect Behavior
+`./deploy-phone.sh --skip-build` installs the existing APK; use it only when that APK is the desired production build. `./test-emulator.sh` leaves a validation APK, so run the regular deployment command after testing. Both scripts use the persistent `.gradle-home` cache and select a project JDK or Android Studio's bundled JDK. `ANDROID_HOME` and `JAVA_HOME` can override those defaults.
 
-- On session finish (native), the app checks HC availability and permission.
-- If permission is granted, it polls up to 8 attempts every 15s for watch sync.
-- If HR arrives, telemetry is saved with source `health_connect` and insights are computed.
-- If not, mock telemetry is attached so every session still has readable insights.
-- In session view, **Update Health Connect** can re-query the original session window.
+Deployment prints ADB output directly, including installation progress. Device commands time out after 20 seconds; APK installation times out after 120 seconds with the failing step identified. `ADB_TIMEOUT_SECONDS` and `ADB_INSTALL_TIMEOUT_SECONDS` override those limits. If installation times out, check the phone for a prompt and verify its app version before retrying, since installation may have progressed on the device. The script preserves input for its device-selection prompt.
 
-## Session View
+After updating, check the footer says **v10.0**. Allow notifications and exact alarms for background gongs. Connect watch data from the Timer screen, open Samsung Health to sync, then use **Refresh watch data** in a saved session. Missing watch measurements do not prevent using the timer or history.
 
-- Session Note card: settle time + HR change narrative (`src/ui/session-language.js`)
-- Evidence panel with summary stats
-- Watch-evidence charts render only for Health Connect sessions with HR samples:
-  - Heart Rate (with settle-time annotation)
-  - SpO2 (with torpor period shading)
-- Raw Data diagnostics panel includes sample counts, min/max/mean, and respiration source/confidence
+## Timer and gongs
 
-## Debug Tools (Browser Console)
+The timer follows wall-clock elapsed time, persists running/paused state, and recovers after reopening. Pauses are excluded from duration and measurement windows. Finish saves the record immediately, keeping recovery state if storage fails.
 
-Available after pressing Start:
+There is one settling strike at 15 seconds. Then there are one, two, three, four, five and six strikes at 15, 30, 45, 60, 75 and 90 minutes. The timer may continue beyond 90 minutes; no further gongs are scheduled. Strikes are seven seconds apart.
 
-```javascript
-meditationDebug.testGong()                  // Play one gong immediately
-meditationDebug.testGong(3)                 // Play three strikes
-meditationDebug.setTime(895)                // Jump timer to 14:55
-meditationDebug.jumpToNextGong()            // Jump to 5s before next gong
-meditationDebug.simulateBioSession('deep')  // Save simulated session and open it
-meditationDebug.devPanel()                  // Toggle Dev panel
-meditationDebug.storage                     // Active storage adapter
+Android uses one alarm per complete cue with a bundled sound. This avoids closely spaced individual alarms, which Android can throttle in Doze. Native alarms own foreground and background audio to avoid duplicate playback. If notifications are denied, foreground Web Audio remains available with a visible explanation. Actual phone battery settings and Doze behavior still require a physical-device check.
+
+## Watch evidence
+
+Normal sessions never receive synthetic fallback readings. They remain saved with pending, unavailable, permission-required or error status when data cannot be read. Native reads happen without a blocking sync overlay, retry on foreground for recent sessions, and can be refreshed manually.
+
+Health Connect HRV readings are already **RMSSD in milliseconds**; the app reports their mean directly. It does not calculate RMSSD again from those summaries. Beat-level HRV cannot be recovered from ordinary heart-rate readings. HRV, breathing and SpO₂ appear only when the provider exports them. Samsung Health/Watch 7 export availability is not proven by emulator tests.
+
+For your Galaxy Watch 7, **keep manually starting exercise mode during meditation for now if that has produced denser heart-rate readings**. This app reads the resulting heart-rate records by time; it does not require the Samsung workout to be labeled meditation, and it does not start or stop a watch workout for you. Stop the workout when you finish.
+
+An alternative to test is watch **Samsung Health → Settings → Heart rate → Measure continuously**. Samsung documents continuous measurement outside a workout, but neither that setting nor exercise mode guarantees a particular Health Connect export cadence. Watch-to-phone synchronization follows Samsung's battery-saving policy. See [Samsung's heart-rate settings](https://www.samsung.com/us/support/answer/ANS10003311/) and [Health Connect synchronization FAQ](https://developer.samsung.com/health/health-connect-faq.html).
+
+Compare two similar 10–15-minute sessions, one with exercise mode and one with continuous measurement alone. After each, stop the workout if used, open Samsung Health on the phone to sync, and refresh the saved session. Compare HR reading count, sampled coverage and largest gap under **Watch evidence → Measurement details**. Keep exercise mode if it consistently produces denser exported data. A gap of over 15 seconds prevents an HR stability window from spanning that gap; this is the app's evidence threshold, not a Samsung sampling promise. More frequent HR readings still cannot substitute for RMSSD or beat-to-beat intervals when HRV is absent.
+
+The pipeline clips readings to the exact active windows, sorts/deduplicates them, preserves provider/unit metadata, reads all pages, and reports gaps/coverage and per-signal errors. Failed optional reads preserve previously imported readings with an explanation. Breathing is never inferred from sparse heart-rate/HRV summaries. Meditation-quality, torpor and breathless labels are not generated. HR stability is a descriptive 60-second observed window with at most 15-second gaps, not a quality score.
+
+The Session screen shows basic measurements and an optional reflection; evidence charts and measurement details start collapsed. Historical derived summaries are recomputed for analysis version 2, and previous mock fallback summaries are hidden. Explicit developer demo sessions are labeled and excluded from practice totals.
+
+## Backups
+
+History has **Export backup** and **Import backup**. JSON contains metadata, reflection, active intervals and all stored telemetry. Existing IDs are skipped; validation completes before writes. Native exports go to `Documents/MeditationBackups`; browser exports download a file. Keep a copy outside the app before uninstalling it.
+
+The browser keeps the newest 250 sessions and removes evicted telemetry. Imports retain that chronological limit. Portable backups are limited to 10 MB, 100,000 total samples and 50,000 samples per series. Export reports oversized backups instead of silently truncating them. Storage failures can interrupt import; existing IDs remain preserved and re-import skips completed records.
+
+## Validation controls
+
+```bash
+./run.sh --validation
 ```
 
-## Architecture Snapshot
+In this build, History → **Dev Debug** exposes an accelerated gong check and boundary jumps. Diagnostic runs do not create practice sessions. Development console tools include `meditationDebug.testGong(3)`, `setTime(895)`, `jumpToNextGong()` and `devPanel()`.
 
-```
-src/
-  main.js                       # Boot, storage adapter selection, migration, router wiring, dev panel
-  style.css
-  timer/
-    timer.js                    # Wall-clock timer logic + visibility handling
-    gong.js                     # Web Audio gong synthesizer
-    background-gong.js          # Android notification scheduling + channels + exact alarm helpers + foreground service
-  storage/
-    storage-interface.js
-    local-storage-adapter.js
-    filesystem-adapter.js
-    mock-adapter.js
-    migration.js
-  bio/
-    bio-math-engine.js          # settle time, respiration extraction, torpor, classification
-    health-connect-service.js   # HC availability/permissions/query/seed
-    mock-data.js
-  ui/
-    router.js
-    session-language.js
-    components/
-      tab-bar.js
-      chart-panel.js
-    views/
-      timer-view.js
-      dashboard-view.js
-      session-view.js
-      insights-view.js
-  utils/
-    date-helpers.js
-    csv.js
-    escape-html.js
-public/
-  service-worker.js
-  manifest.json
-www/                            # Build output (do not edit)
-```
+For browser smoke validation: start, reload while running, pause, reload while paused, resume/finish, save a reflection and reload, check History/Insights, export/import a backup, and inspect measured evidence with missing optional signals. Check phone-width layout for overflow and console errors.
 
-## Versioning Rule (Important)
-
-When changing app UI/runtime files (`src/`, `index.html`, service worker behavior), bump:
-
-1. `APP_VERSION` in `src/main.js`
-2. `CACHE_NAME` in `public/service-worker.js`
-
-Current values:
-- `APP_VERSION = 'v9.1'`
-- `CACHE_NAME = 'meditation-timer-v46'`
-
-This prevents stale cached `index.html` from masking UI updates on-device.
+Runtime source lives in `src/`; `www/` and Android's public assets are generated by build/sync. When changing runtime code, bump `APP_VERSION` in `src/main.js` and `CACHE_NAME` in `public/service-worker.js`. The build replaces the source cache name with a hash of the generated shell. Native builds include the pre-rendered gong resources generated by `npm run build`.

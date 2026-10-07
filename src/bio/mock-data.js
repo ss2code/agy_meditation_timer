@@ -34,7 +34,8 @@ const REF_DURATION = 2700;
  * @param {number} startMs - epoch ms for session start
  * @param {number} durationSecs - actual session duration
  * @param {'deep'|'restless'|'somnolent'} [profileName='deep']
- * @returns {{ hr, hrv, temp, spo2, source: 'mock' }}
+ * @returns {{ hr, hrv, rr, temp, spo2, source: 'mock' }}
+ * Raw synthetic RR intervals live in rr; hrv is reserved for RMSSD summaries.
  */
 export function generateMockTelemetry(startMs, durationSecs, profileName = 'deep') {
     const generators = {
@@ -43,7 +44,7 @@ export function generateMockTelemetry(startMs, durationSecs, profileName = 'deep
                 const target = t < 600 ? 75 - (t / 600) * 17 : 58;
                 return target + Math.sin(t * 0.05) * 2;
             },
-            hrv: (t) => {
+            rr: (t) => {
                 const baseRR = 900 + (t / REF_DURATION) * 100;
                 return baseRR + Math.sin((2 * Math.PI * t) / 12) * 80;
             },
@@ -52,13 +53,13 @@ export function generateMockTelemetry(startMs, durationSecs, profileName = 'deep
         },
         restless: {
             hr: (t) => 80 + (Math.sin(t * 0.3) + Math.cos(t * 0.7)) * 6,
-            hrv: (t) => 750 + Math.sin(t * 1.3) * 120 + Math.random() * 60,
+            rr: (t) => 750 + Math.sin(t * 1.3) * 120 + Math.random() * 60,
             temp: (t) => 33.2 - (t / REF_DURATION) * 0.3 + (Math.random() - 0.5) * 0.1,
             spo2: () => 97 + (Math.random() - 0.5) * 0.5,
         },
         somnolent: {
             hr: (t) => 70 - (t / REF_DURATION) * 15 + (Math.random() - 0.5) * 3,
-            hrv: (t) => {
+            rr: (t) => {
                 const baseRR = 820 + (t / REF_DURATION) * 150;
                 return baseRR + Math.sin((2 * Math.PI * t) / 20) * 50;
             },
@@ -74,7 +75,8 @@ export function generateMockTelemetry(startMs, durationSecs, profileName = 'deep
     const profile = generators[profileName] || generators.deep;
     return {
         hr:   makeSeries(startMs, durationSecs, 5,  profile.hr),
-        hrv:  makeSeries(startMs, durationSecs, 1,  profile.hrv),
+        hrv: [],
+        rr:   makeSeries(startMs, durationSecs, 1,  profile.rr),
         temp: makeSeries(startMs, durationSecs, 30, profile.temp),
         spo2: makeSeries(startMs, durationSecs, 60, profile.spo2),
         source: 'mock',
@@ -84,14 +86,16 @@ export function generateMockTelemetry(startMs, durationSecs, profileName = 'deep
 /**
  * Profile A — "The Restless Mind"
  * High starting HR, erratic fluctuations, never settles.
- * Expected: settleTime = null, no breathless periods, friction flags.
+ * Fictional oscillating HR and declining temperature fixture.
  */
 export const PROFILE_RESTLESS = {
+    source: 'mock',
+    hrv: [],
     hr: makeSeries(BASE_MS, DURATION, 5, (t) => {
         const noise = (Math.sin(t * 0.3) + Math.cos(t * 0.7)) * 6;
         return 80 + noise;
     }),
-    hrv: makeSeries(BASE_MS, DURATION, 1, (t) => {
+    rr: makeSeries(BASE_MS, DURATION, 1, (t) => {
         // Erratic RR intervals (600-900ms range, low coherence)
         return 750 + Math.sin(t * 1.3) * 120 + Math.random() * 60;
     }),
@@ -105,15 +109,17 @@ export const PROFILE_RESTLESS = {
 /**
  * Profile B — "Deep Absorption"
  * HR smooth decline, coherent HRV with clear RSA, rising skin temp.
- * Expected: settleTime ~3min, breathless periods, rising trend, deep_absorption.
+ * Fictional profile for exercising recorded-value summaries, not a state label.
  */
 export const PROFILE_DEEP = {
+    source: 'mock',
+    hrv: [],
     hr: makeSeries(BASE_MS, DURATION, 5, (t) => {
         // Smooth decline from 75 to 58 over first 10 min, then stable
         const target = t < 600 ? 75 - (t / 600) * 17 : 58;
         return target + Math.sin(t * 0.05) * 2;
     }),
-    hrv: makeSeries(BASE_MS, DURATION, 1, (t) => {
+    rr: makeSeries(BASE_MS, DURATION, 1, (t) => {
         // Coherent RSA wave at ~5 bpm (0.083 Hz), period = 12s
         const baseRR = 900 + (t / DURATION) * 100; // Rising as HR drops
         const rsaWave = Math.sin((2 * Math.PI * t) / 12) * 80; // 5 bpm RSA
@@ -129,13 +135,15 @@ export const PROFILE_DEEP = {
 /**
  * Profile C — "Somnolence"
  * Dropping HR + respiration, with SpO2 also dropping.
- * Expected: torpidFlag = true, somnolent classification.
+ * Fictional profile; the generated pattern cannot establish sleep or torpor.
  */
 export const PROFILE_SOMNOLENT = {
+    source: 'mock',
+    hrv: [],
     hr: makeSeries(BASE_MS, DURATION, 5, (t) => {
         return 70 - (t / DURATION) * 15 + (Math.random() - 0.5) * 3;
     }),
-    hrv: makeSeries(BASE_MS, DURATION, 1, (t) => {
+    rr: makeSeries(BASE_MS, DURATION, 1, (t) => {
         // Moderate coherence, slow RSA (approaching sleep)
         const baseRR = 820 + (t / DURATION) * 150;
         const rsaWave = Math.sin((2 * Math.PI * t) / 20) * 50;

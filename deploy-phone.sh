@@ -15,7 +15,16 @@ for arg in "$@"; do
 done
 
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
+if [[ -z "${ANDROID_HOME:-}" && -f "$PROJECT_ROOT/android/local.properties" ]]; then
+  ANDROID_HOME=$(awk -F= '/^sdk.dir=/ {print $2}' "$PROJECT_ROOT/android/local.properties" | head -1)
+fi
 ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+# Prefer a project-managed JDK, then Android Studio's bundled runtime.
+if [[ -z "${JAVA_HOME:-}" ]]; then
+  for candidate in "$PROJECT_ROOT"/.jdk21/*/Contents/Home "/Applications/Android Studio.app/Contents/jbr/Contents/Home"; do
+    if [[ -x "$candidate/bin/java" ]]; then export JAVA_HOME="$candidate"; break; fi
+  done
+fi
 ADB="$ANDROID_HOME/platform-tools/adb"
 APP_ID="com.shyamsuri.meditationtimer"
 APK="$PROJECT_ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
@@ -26,26 +35,49 @@ success() { echo -e "${GREEN}[deploy]${RESET} $*"; }
 warn()    { echo -e "${YELLOW}[deploy]${RESET} $*"; }
 error()   { echo -e "${RED}[deploy]${RESET} $*"; exit 1; }
 
+ADB_TIMEOUT_SECONDS="${ADB_TIMEOUT_SECONDS:-20}"
+ADB_INSTALL_TIMEOUT_SECONDS="${ADB_INSTALL_TIMEOUT_SECONDS:-120}"
+for limit in "$ADB_TIMEOUT_SECONDS" "$ADB_INSTALL_TIMEOUT_SECONDS"; do
+  [[ "$limit" =~ ^[1-9][0-9]*$ ]] || error "ADB timeouts must be positive whole seconds."
+done
+[[ -x "$ADB" ]] || error "Android adb not found at $ADB. Set ANDROID_HOME to your SDK directory."
+adb_timed() { local limit="$1"; shift; /usr/bin/perl "$PROJECT_ROOT/scripts/with-timeout.pl" "$limit" "$ADB" "$@"; }
+
+# Use installed project CLIs directly: npm/npx are unnecessary when dependencies exist.
+if [ "$SKIP_BUILD" = false ]; then
+  NODE_BIN="${MEDITATION_NODE:-$(command -v node || true)}"
+  if [[ -z "$NODE_BIN" && -x "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node" ]]; then
+    NODE_BIN="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node"
+  fi
+  [[ -x "$NODE_BIN" ]] || error "Node.js 22+ is required to rebuild. Install Node or set MEDITATION_NODE; --skip-build uses the existing APK."
+  "$NODE_BIN" -e 'if(Number(process.versions.node.split(".")[0])<22)process.exit(1)' || error "Node.js 22+ is required by Capacitor."
+  export PATH="$(dirname "$NODE_BIN"):$PATH"
+  [[ -f "$PROJECT_ROOT/node_modules/vite/bin/vite.js" && -f "$PROJECT_ROOT/node_modules/@capacitor/cli/bin/capacitor" ]] || error "Project dependencies are missing. With Node/npm installed, run npm ci once, then retry."
+  info "Build runtime: $NODE_BIN"
+else
+  [[ -f "$APK" ]] || error "No APK found at $APK — run without --skip-build first."
+fi
+
 # ── Prerequisites ──────────────────────────────────────────────────────────────
 echo ""
 echo -e "${CYAN}Before continuing, make sure:${RESET}"
 echo "  1. USB cable is plugged in (phone → Mac)"
 echo "  2. Phone screen is unlocked"
 echo "  3. Tap 'Allow' on the 'Allow USB debugging?' dialog if it appears"
-echo "  4. Auto Blocker is OFF: Settings → Security and privacy → Auto Blocker"
+echo "  4. If Samsung blocks USB installation, check Settings → Security and privacy → Auto Blocker"
 echo ""
-read -rp "Press Enter when ready..."
+read -rp "Press Enter when ready..." || error "No input received. Run this script in an interactive terminal."
 echo ""
 
 # ── Device selection ───────────────────────────────────────────────────────────
 info "Scanning for connected devices..."
-sleep 1   # give adb a moment after any just-connected cable
+DEVICE_LINES=$(adb_timed "$ADB_TIMEOUT_SECONDS" devices) || error "Could not scan devices. Reconnect the USB cable and retry."
 
 # Collect all 'device' lines (excludes 'offline', 'unauthorized')
 ALL_LINES=()
 while IFS= read -r line; do
   ALL_LINES+=("$line")
-done < <("$ADB" devices 2>/dev/null | tail -n +2 | grep -w "device" || true)
+done < <(printf '%s\n' "$DEVICE_LINES" | tail -n +2 | grep -w "device" || true)
 
 if [ ${#ALL_LINES[@]} -eq 0 ]; then
   error "No authorized devices found. Check the USB debugging prompt on your phone."
@@ -88,7 +120,7 @@ else
       label=" ${YELLOW}(emulator)${RESET}"
     else
       # Try to get the friendly model name
-      model=$("$ADB" -s "$serial" shell getprop ro.product.model 2>/dev/null | tr -d '\r' || echo "")
+      model=$(adb_timed "$ADB_TIMEOUT_SECONDS" -s "$serial" shell -n getprop ro.product.model 2>/dev/null | tr -d '\r' || true)
       [ -n "$model" ] && label=" ${GREEN}($model)${RESET}"
     fi
     echo -e "  $((i+1))) $serial$label"
@@ -114,41 +146,36 @@ echo ""
 if [ "$SKIP_BUILD" = false ]; then
   info "Building web bundle with Vite..."
   cd "$PROJECT_ROOT"
-  if [ ! -d "node_modules" ]; then
-    info "node_modules missing — running npm install first..."
-    npm install
-  fi
-  npm run build
+  "$NODE_BIN" scripts/generate-gong.mjs
+  "$NODE_BIN" node_modules/vite/bin/vite.js build
   success "www/ updated"
 
   info "Syncing Capacitor..."
-  npx cap sync android 2>&1 | grep -E "✔|error|warn" || true
+  "$NODE_BIN" node_modules/@capacitor/cli/bin/capacitor sync android
 
   info "Building APK (--no-daemon required on macOS Sequoia)..."
   cd "$PROJECT_ROOT/android"
   GRADLE_USER_HOME="$PROJECT_ROOT/.gradle-home" \
     ./gradlew assembleDebug --no-daemon --project-cache-dir=/tmp/gradle-project-cache \
-    --quiet 2>&1 | tail -5
+    --quiet
   success "APK built → $APK"
 else
-  if [ ! -f "$APK" ]; then
-    error "No APK found at $APK — run without --skip-build first."
-  fi
   warn "Build skipped (--skip-build)"
 fi
 
 # ── Deploy ─────────────────────────────────────────────────────────────────────
 info "Force-stopping any running instance..."
-"$ADB" -s "$DEVICE" shell am force-stop "$APP_ID" 2>/dev/null || true
+adb_timed "$ADB_TIMEOUT_SECONDS" -s "$DEVICE" shell -n am force-stop "$APP_ID" || error "Could not stop the app on the device. Reconnect USB and retry."
 
 info "Installing APK on $DEVICE..."
-"$ADB" -s "$DEVICE" install -r "$APK" 2>&1 | grep -v "^$"
+if ! adb_timed "$ADB_INSTALL_TIMEOUT_SECONDS" -s "$DEVICE" install -r "$APK"; then
+  error "APK installation failed or timed out. Check the phone for an installation prompt and verify its app version before retrying. No app data was cleared."
+fi
 
-info "Clearing app data (WebView SW cache, localStorage)..."
-"$ADB" -s "$DEVICE" shell pm clear "$APP_ID" 2>/dev/null || true
+info "Preserving session history and active timer..."
 
 info "Launching $APP_ID..."
-"$ADB" -s "$DEVICE" shell am start -n "$APP_ID/.MainActivity"
+adb_timed "$ADB_TIMEOUT_SECONDS" -s "$DEVICE" shell -n am start -n "$APP_ID/.MainActivity" || error "APK was installed, but launching failed. Open Meditation Timer on the phone manually."
 
 echo ""
 success "App deployed and launched on $DEVICE"

@@ -1,6 +1,6 @@
 // service-worker.js — PWA offline cache (Vite build: dynamic cache strategy)
 // Since Vite output has hashed filenames, we cache dynamically on first visit.
-const CACHE_NAME = 'meditation-timer-v47';
+const CACHE_NAME = 'meditation-timer-v48';
 
 self.addEventListener('install', (e) => {
     self.skipWaiting();
@@ -35,7 +35,7 @@ self.addEventListener('fetch', (e) => {
     const url = new URL(e.request.url);
 
     // Only cache same-origin requests
-    if (url.origin !== location.origin) {
+    if (e.request.method !== 'GET' || url.origin !== location.origin) {
         return;
     }
 

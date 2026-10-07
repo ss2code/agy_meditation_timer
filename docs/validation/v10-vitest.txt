@@ -1,0 +1,188 @@
+
+> meditation-timer@10.0.0 test
+> vitest run
+
+
+ RUN  v1.6.1 /Users/sdev/Dev/projects/prj_meditation_tmr
+
+stdout | src/storage/migration.test.js > runMigrationIfNeeded > migrates old sessions and sets migration flag
+[migration] Migrated 2 sessions from v1 to v2
+
+stdout | src/storage/migration.test.js > runMigrationIfNeeded > converts old fields to v2 schema
+[migration] Migrated 1 sessions from v1 to v2
+
+stderr | src/storage/migration.test.js > runMigrationIfNeeded > handles malformed JSON gracefully
+[migration] Could not parse old session data
+
+stdout | src/storage/migration.test.js > runMigrationIfNeeded > does not migrate twice on second call
+[migration] Migrated 1 sessions from v1 to v2
+
+ ✓ src/storage/migration.test.js  (7 tests) 2ms
+stdout | src/bio/health-connect-service.test.js > Health Connect availability > preserves the plugin availability reason {"available":true}
+[HC] isAvailable: {"available":true}
+
+stdout | src/bio/health-connect-service.test.js > Health Connect availability > preserves the plugin availability reason {"available":false,"reason":"Health Connect is unavailable on this device."}
+[HC] isAvailable: {"available":false,"reason":"Health Connect is unavailable on this device."}
+
+stdout | src/bio/health-connect-service.test.js > Health Connect availability > preserves the plugin availability reason {"available":false,"reason":"Health Connect needs an update."}
+[HC] isAvailable: {"available":false,"reason":"Health Connect needs an update."}
+
+stdout | src/bio/health-connect-service.test.js > Health Connect availability > preserves the plugin availability reason {"available":false,"platform":"web"}
+[HC] isAvailable: {"available":false,"platform":"web"}
+
+stdout | src/bio/health-connect-service.test.js > Health Connect availability > preserves the plugin availability reason {"available":false,"reason":"notSupported"}
+[HC] isAvailable: {"available":false,"reason":"notSupported"}
+
+stdout | src/bio/health-connect-service.test.js > Health Connect availability > preserves the plugin availability reason {"available":false,"reason":"notInstalled"}
+[HC] isAvailable: {"available":false,"reason":"notInstalled"}
+
+stdout | src/bio/health-connect-service.test.js > read permissions > requestPermissions accepts required HR while reporting optional missing signals
+[HC] requestAuthorization result: {"readAuthorized":["heartRate"]}
+
+stdout | src/bio/health-connect-service.test.js > read permissions > checkPermissions accepts required HR while reporting optional missing signals
+[HC] checkAuthorization result: {"readAuthorized":["heartRate"]}
+
+stdout | src/bio/health-connect-service.test.js > querySession > queries all internally paginated records and preserves the last of more than 2000 HR samples
+[HC] querySession window: 2026-03-06T08:00:00.000Z → 2026-03-06T08:45:01.000Z (45.0 min)
+[HC]   HR: 2701 samples
+[HC]   HRV: 0 samples
+[HC]   SpO2: 0 samples
+[HC]   Resp: 0 samples
+
+stdout | src/bio/health-connect-service.test.js > querySession > clips raw samples to exact session boundaries, normalizes and preserves provenance and units
+[HC] querySession window: 2026-03-06T08:00:10.000Z → 2026-03-06T08:01:40.000Z (1.5 min)
+[HC]   HR: 6 samples
+[HC]   HRV: 0 samples
+[HC]   SpO2: 0 samples
+[HC]   Resp: 0 samples
+
+stdout | src/bio/health-connect-service.test.js > querySession > distinguishes a failed type read from an empty successful read
+[HC] querySession window: 2026-03-06T08:00:00.000Z → 2026-03-06T08:01:40.000Z (1.7 min)
+[HC]   HR: 1 samples
+[HC]   SpO2: 0 samples
+[HC]   Resp: 0 samples
+
+stderr | src/bio/health-connect-service.test.js > querySession > distinguishes a failed type read from an empty successful read
+[HC]   HRV: REJECTED — Error: Permission denied for HRV
+    at Object.<anonymous> (/Users/sdev/Dev/projects/prj_meditation_tmr/src/bio/health-connect-service.test.js:67:60)
+    at Object.mockCall (file:///Users/sdev/Dev/projects/prj_meditation_tmr/node_modules/@vitest/spy/dist/index.js:50:17)
+    at Object.spy [as readSamples] (file:///Users/sdev/Dev/projects/prj_meditation_tmr/node_modules/tinyspy/dist/index.js:42:80)
+    at Module.querySession (/Users/sdev/Dev/projects/prj_meditation_tmr/src/bio/health-connect-service.js:185:16)
+    at /Users/sdev/Dev/projects/prj_meditation_tmr/src/bio/health-connect-service.test.js:71:33
+    at file:///Users/sdev/Dev/projects/prj_meditation_tmr/node_modules/@vitest/runner/dist/index.js:135:14
+    at file:///Users/sdev/Dev/projects/prj_meditation_tmr/node_modules/@vitest/runner/dist/index.js:60:26
+    at runTest (file:///Users/sdev/Dev/projects/prj_meditation_tmr/node_modules/@vitest/runner/dist/index.js:781:17)
+    at runSuite (file:///Users/sdev/Dev/projects/prj_meditation_tmr/node_modules/@vitest/runner/dist/index.js:909:15)
+    at runSuite (file:///Users/sdev/Dev/projects/prj_meditation_tmr/node_modules/@vitest/runner/dist/index.js:909:15)
+
+stdout | src/bio/health-connect-service.test.js > querySession > reports a malformed native response as a failed read rather than an empty signal
+[HC] querySession window: 2026-03-06T08:00:00.000Z → 2026-03-06T08:01:40.000Z (1.7 min)
+[HC]   HR: 0 samples
+[HC]   HRV: 0 samples
+[HC]   SpO2: 0 samples
+[HC]   Resp: 0 samples
+
+stdout | src/bio/health-connect-service.test.js > querySession > ignores malformed native sample entries while retaining valid readings
+[HC] querySession window: 2026-03-06T08:00:00.000Z → 2026-03-06T08:01:40.000Z (1.7 min)
+[HC]   HR: 2 samples
+[HC]   HRV: 0 samples
+[HC]   SpO2: 0 samples
+[HC]   Resp: 0 samples
+
+ ✓ src/bio/health-connect-service.test.js  (14 tests) 25ms
+ ✓ src/utils/date-helpers.test.js  (19 tests) 29ms
+ ✓ src/bio/telemetry-acquisition.test.js  (5 tests) 3ms
+stdout | src/timer/timer.test.js > wall-clock timer > tracks elapsed time from Date.now(), not tick count
+[timer] cue elapsed=15 strikes=1
+
+ ✓ src/ui/views/session-view.test.js  (6 tests) 3ms
+stdout | src/timer/timer.test.js > wall-clock timer > shows correct time after screen-off scenario (many minutes, few ticks)
+[timer] cue elapsed=15 strikes=1
+[timer] cue elapsed=900 strikes=1
+[timer] cue elapsed=1800 strikes=2
+
+ ✓ src/ui/views/dashboard-view.test.js  (6 tests) 10ms
+stdout | src/timer/timer.test.js > wall-clock timer > saves correct duration on finish after throttled interval
+[timer] cue elapsed=15 strikes=1
+[timer] cue elapsed=900 strikes=1
+[timer] cue elapsed=1800 strikes=2
+
+stdout | src/timer/timer.test.js > wall-clock timer > pause and resume preserves accumulated time
+[timer] cue elapsed=15 strikes=1
+
+stdout | src/timer/timer.test.js > wall-clock timer > handleVisibilityResume syncs elapsed time immediately
+[timer] cue elapsed=15 strikes=1
+
+stdout | src/timer/timer.test.js > wall-clock timer > handleVisibilityResume is no-op when paused
+[timer] cue elapsed=15 strikes=1
+
+stdout | src/timer/timer.test.js > wall-clock timer > fires settling gong at t=15 even after throttled interval
+[timer] cue elapsed=15 strikes=1
+
+stdout | src/timer/timer.test.js > wall-clock timer > fires 15-minute gong even if interval was frozen across boundary
+[timer] cue elapsed=15 strikes=1
+[timer] cue elapsed=900 strikes=1
+
+stdout | src/timer/timer.test.js > wall-clock timer > setElapsedTime (debug) resets wall-clock baseline
+[timer] cue elapsed=900 strikes=1
+
+stdout | src/timer/timer.test.js > wall-clock timer > multiple pause/resume cycles accumulate correctly
+[timer] cue elapsed=15 strikes=1
+
+stdout | src/timer/timer.test.js > wall-clock timer > fires 2 strikes at the 30-minute mark
+[timer] cue elapsed=15 strikes=1
+[timer] cue elapsed=900 strikes=1
+[timer] cue elapsed=1800 strikes=2
+
+stdout | src/timer/timer.test.js > wall-clock timer > fires 3 strikes at the 45-minute mark
+[timer] cue elapsed=15 strikes=1
+[timer] cue elapsed=900 strikes=1
+[timer] cue elapsed=1800 strikes=2
+[timer] cue elapsed=2700 strikes=3
+
+ ✓ src/utils/csv.test.js  (11 tests) 2ms
+stdout | src/timer/timer.test.js > wall-clock timer > settling gong fires exactly 1 strike at t=15
+[timer] cue elapsed=15 strikes=1
+
+ ✓ src/ui/session-language.test.js  (10 tests) 2ms
+stdout | src/timer/timer.test.js > wall-clock timer > handleVisibilityHidden schedules background gongs when running
+[timer] cue elapsed=15 strikes=1
+
+stdout | src/timer/recovery.test.js > session recovery > restores running wall time after a process restart without replaying past cues
+[timer] cue elapsed=15 strikes=1
+
+stdout | src/timer/recovery.test.js > session recovery > records separate active intervals and excludes pause time from duration
+[timer] cue elapsed=15 strikes=1
+
+ ✓ src/timer/timer.test.js  (16 tests) 229ms
+stdout | src/timer/timer.test.js > wall-clock timer > finishTimer resets all state for a fresh session
+[timer] cue elapsed=15 strikes=1
+[timer] cue elapsed=15 strikes=1
+
+stdout | src/timer/native-gong.test.js > native alarm lifecycle > cancels owned OS alarms after a process restart, leaving unrelated IDs alone
+[gong] [2026-10-07T03:18:49.205Z] CANCEL restart
+
+ ✓ src/timer/recovery.test.js  (5 tests) 39ms
+ ✓ src/timer/background-gong.test.js  (10 tests) 4ms
+ ✓ src/storage/local-storage-adapter.test.js  (3 tests) 36ms
+stdout | src/timer/native-gong.test.js > native alarm lifecycle > serializes a pause arriving during a slow schedule
+[gong] [2026-10-07T03:18:49.262Z] SCHEDULE  elapsed=1795: 1800s/2/gong_2, 2700s/3/gong_3, 3600s/4/gong_4, 4500s/5/gong_5, 5400s/6/gong_6
+[gong] [2026-10-07T03:18:49.262Z] CANCEL pause
+
+stdout | src/timer/native-gong.test.js > native alarm lifecycle > retains foreground audio when native notifications are denied
+[gong] [2026-10-07T03:18:49.266Z] Notifications denied: foreground Web Audio only
+
+ ✓ src/timer/native-gong.test.js  (3 tests) 65ms
+ ✓ src/storage/session-updates.test.js  (2 tests) 3ms
+ ✓ src/__tests__/escape-html.test.js  (5 tests) 3ms
+ ✓ src/bio/bio-math-engine.test.js  (87 tests) 371ms
+ ✓ src/timer/gong.test.js  (2 tests) 3ms
+ ✓ src/__tests__/filesystem-validation.test.js  (1 test) 4ms
+ ✓ src/__tests__/router-sanitize.test.js  (1 test) 1ms
+ ✓ src/timer/gong-assets.test.js  (6 tests) 63ms
+ ✓ src/storage/session-backup.test.js  (29 tests) 479ms
+
+ Test Files  21 passed (21)
+      Tests  248 passed (248)
+   Start at  08:48:48
+   Duration  756ms (transform 446ms, setup 2ms, collect 912ms, tests 1.38s, environment 3ms, prepare 1.27s)
