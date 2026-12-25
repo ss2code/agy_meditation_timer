@@ -23,7 +23,7 @@ Builds `www/` and previews at `http://localhost:4173`.
 ```bash
 npm test
 ```
-Current: **252 tests** (Vitest), including deployment CLI regressions. Native integration: `./test-emulator.sh` (3 tests).
+Current: Vitest regression suite covering timer, periodic gongs, recovery, storage, backups, UI views, and deployment CLI. Native integration: `./test-emulator.sh` (3 tests).
 
 ## Architecture
 
@@ -31,8 +31,8 @@ Vite PWA (ES modules) wrapped by Capacitor.
 
 ```
 src/
-  main.js                    ← boot, storage adapter selection, migration, router wiring, dev panel
-  style.css
+  main.js                    ← boot, storage adapter selection, migration, router wiring, validation drawer
+  style.css                  ← Quiet Sanctuary design tokens (Daylight Parchment + Dusk Sanctuary AMOLED)
   timer/
     timer.js                 ← wall-clock elapsed time, recovery + active intervals
     gong.js                  ← Web Audio gong synthesis
@@ -44,28 +44,25 @@ src/
     filesystem-adapter.js
     mock-adapter.js
     migration.js
-    session-backup.js        ← validated portable JSON import/export
+    session-backup.js        ← validated portable JSON import/export (legacy v2 read-compatible)
     session-updates.js       ← serialized session field updates
-  bio/
-    bio-math-engine.js       ← measured summaries, provider RMSSD, coverage + HR stability
-    health-connect-service.js ← HC availability/permissions/paginated reads
-    telemetry-acquisition.js ← asynchronous reads, statuses, retries + analysis upgrades
-    mock-data.js
   ui/
     router.js
-    session-language.js
+    theme.js                 ← Dusk Sanctuary vs Warm Light running preference
+    session-language.js      ← gong milestone copy & note previews
     components/
-      tab-bar.js
-      chart-panel.js
+      tab-bar.js             ← inline SVG bottom navigation
+      practice-chart.js      ← zero-dependency 30-day SVG chart & 28-day rhythm grid
     views/
-      timer-view.js
-      session-view.js
-      dashboard-view.js
-      insights-view.js
+      timer-view.js          ← circular 15-min gong progress ring, sanctuary states, discard
+      session-view.js        ← serene completion summary + whisper-quiet optional note
+      dashboard-view.js      ← History journal timeline + Settings/Backup sheet
+      insights-view.js       ← practice overview, 30-day chart, 4-week rhythm, sitting habits
   utils/
     date-helpers.js
-    csv.js
     escape-html.js
+plugins/
+  health-connect/            ← dormant, unbundled Samsung Watch / Health Connect biofeedback archive
 public/
   service-worker.js          ← offline cache (CACHE_NAME)
   manifest.json
@@ -105,8 +102,8 @@ When changing app runtime/UI files, bump both:
 2. `CACHE_NAME` in `public/service-worker.js`
 
 Current values:
-- `APP_VERSION = 'v10.0'`
-- `CACHE_NAME = 'meditation-timer-v48'` (build replaces it with a shell hash)
+- `APP_VERSION = 'v11.3'`
+- `CACHE_NAME = 'meditation-timer-v52'` (build replaces it with a shell hash)
 
 If `CACHE_NAME` is not bumped, old cached `index.html` can mask updates on device.
 

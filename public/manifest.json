@@ -3,8 +3,8 @@
   "short_name": "Meditate",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#E0F2F1",
-  "theme_color": "#E0F2F1",
+  "background_color": "#F5F3EE",
+  "theme_color": "#F5F3EE",
   "icons": [
     {
       "src": "icon-192.png",

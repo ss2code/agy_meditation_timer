@@ -32,10 +32,13 @@ if [[ -z "${ANDROID_HOME:-}" && -f "$PROJECT_ROOT/android/local.properties" ]]; 
   ANDROID_HOME=$(awk -F= '/^sdk.dir=/ {print $2}' "$PROJECT_ROOT/android/local.properties" | head -1)
 fi
 ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
-# Prefer a project-managed JDK, then Android Studio's bundled runtime.
-if [[ -z "${JAVA_HOME:-}" ]]; then
+# Prefer a Java 21 runtime (required by Capacitor 8 / Android Gradle Plugin).
+is_java_21() {
+  [[ -n "${1:-}" && -x "$1/bin/java" ]] && "$1/bin/java" -version 2>&1 | grep -q 'version "21'
+}
+if ! is_java_21 "${JAVA_HOME:-}"; then
   for candidate in "$PROJECT_ROOT"/.jdk21/*/Contents/Home "/Applications/Android Studio.app/Contents/jbr/Contents/Home"; do
-    if [[ -x "$candidate/bin/java" ]]; then export JAVA_HOME="$candidate"; break; fi
+    if is_java_21 "$candidate"; then export JAVA_HOME="$candidate"; break; fi
   done
 fi
 ADB="$ANDROID_HOME/platform-tools/adb"
@@ -84,8 +87,11 @@ cmd_full_flow() {
     info "Booting AVD '$AVD_NAME' …"
     nohup "$EMULATOR" -avd "$AVD_NAME" -no-snapshot-load > /tmp/meditation-emulator.log 2>&1 &
     info "Waiting for emulator …"
-    "$ADB" wait-for-device
-    until [[ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; do
+    until "$ADB" devices 2>/dev/null | grep -q "^emulator-.*[[:space:]]device$"; do
+      sleep 2
+    done
+    EMULATOR_SERIAL=$("$ADB" devices 2>/dev/null | awk '/^emulator-.*[[:space:]]device$/ {print $1; exit}')
+    until [[ "$("$ADB" -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; do
       sleep 2
     done
     success "Emulator '$AVD_NAME' is ready"
@@ -99,11 +105,19 @@ cmd_full_flow() {
 
   # ── 2. Build web + Capacitor sync ──
   if [ "$SKIP_BUILD" = false ]; then
-    info "Building web sources with Vite …"
-    npm run build -- --mode "$BUILD_MODE"
+    local NODE_BIN="${MEDITATION_NODE:-$(command -v node || true)}"
+    if [[ -z "$NODE_BIN" && -x "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node" ]]; then
+      NODE_BIN="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node"
+    fi
+    [[ -x "$NODE_BIN" ]] || { echo "ERROR: Node.js 22+ is required to build." >&2; exit 1; }
+    export PATH="$(dirname "$NODE_BIN"):$PATH"
+
+    info "Building web sources with Vite ($BUILD_MODE) …"
+    "$NODE_BIN" scripts/generate-gong.mjs
+    "$NODE_BIN" node_modules/vite/bin/vite.js build --mode "$BUILD_MODE"
     success "www/ is up to date"
     info "Syncing Capacitor …"
-    npx cap sync android
+    "$NODE_BIN" node_modules/@capacitor/cli/bin/capacitor sync android
   fi
 
   # ── 3. APK ──
@@ -113,9 +127,11 @@ cmd_full_flow() {
   else
     info "Building APK (--no-daemon required on macOS Sequoia) …"
     cd "$PROJECT_ROOT/android"
+    GRADLE_OPTS_EXTRA=()
+    [[ -n "${JAVA_HOME:-}" ]] && GRADLE_OPTS_EXTRA+=("-Porg.gradle.java.installations.paths=$JAVA_HOME")
     GRADLE_USER_HOME="$GRADLE_HOME_DIR" \
       ./gradlew assembleDebug --no-daemon --project-cache-dir=/tmp/gradle-project-cache \
-      --quiet
+      ${GRADLE_OPTS_EXTRA[@]+"${GRADLE_OPTS_EXTRA[@]}"} --quiet
     success "APK built → $APK"
     cd "$PROJECT_ROOT"
   fi

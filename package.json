@@ -1,7 +1,7 @@
 {
   "name": "meditation-timer",
-  "version": "10.0.0",
-  "description": "Biofeedback meditation timer PWA",
+  "version": "11.3.0",
+  "description": "Minimalist meditation timer PWA with periodic gong cues",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -20,12 +20,7 @@
     "@capacitor/core": "^8.1.0",
     "@capacitor/filesystem": "^8.1.2",
     "@capacitor/local-notifications": "^8.0.2",
-    "@capawesome-team/capacitor-android-foreground-service": "^8.0.1",
-    "@capgo/capacitor-health": "^8.2.17",
-    "chart.js": "^4.4.0",
-    "chartjs-adapter-date-fns": "^3.0.0",
-    "chartjs-plugin-annotation": "^3.1.0",
-    "date-fns": "^3.0.0"
+    "@capawesome-team/capacitor-android-foreground-service": "^8.0.1"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.1.0",

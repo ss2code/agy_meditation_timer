@@ -49,19 +49,4 @@
     <!-- Foreground service permissions for background gong resilience -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-
-
-    <!-- Health Connect permissions (Phase 6) -->
-    <uses-permission android:name="android.permission.health.READ_HEART_RATE"/>
-    <uses-permission android:name="android.permission.health.READ_HEART_RATE_VARIABILITY"/>
-    <uses-permission android:name="android.permission.health.READ_OXYGEN_SATURATION"/>
-    <uses-permission android:name="android.permission.health.READ_RESPIRATORY_RATE"/>
-    <!-- Required for Health Connect intent resolution on Android 11+ -->
-    <queries>
-        <package android:name="com.google.android.apps.healthdata" />
-        <package android:name="com.samsung.android.health.connect" />
-        <intent>
-            <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
-        </intent>
-    </queries>
 </manifest>

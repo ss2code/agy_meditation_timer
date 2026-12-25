@@ -19,10 +19,14 @@ if [[ -z "${ANDROID_HOME:-}" && -f "$PROJECT_ROOT/android/local.properties" ]]; 
   ANDROID_HOME=$(awk -F= '/^sdk.dir=/ {print $2}' "$PROJECT_ROOT/android/local.properties" | head -1)
 fi
 ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
-# Prefer a project-managed JDK, then Android Studio's bundled runtime.
-if [[ -z "${JAVA_HOME:-}" ]]; then
+# Prefer a Java 21 runtime (required by Capacitor 8 / Android Gradle Plugin).
+# Uses project-managed .jdk21 or Android Studio's JBR if JAVA_HOME is unset or not Java 21.
+is_java_21() {
+  [[ -n "${1:-}" && -x "$1/bin/java" ]] && "$1/bin/java" -version 2>&1 | grep -q 'version "21'
+}
+if ! is_java_21 "${JAVA_HOME:-}"; then
   for candidate in "$PROJECT_ROOT"/.jdk21/*/Contents/Home "/Applications/Android Studio.app/Contents/jbr/Contents/Home"; do
-    if [[ -x "$candidate/bin/java" ]]; then export JAVA_HOME="$candidate"; break; fi
+    if is_java_21 "$candidate"; then export JAVA_HOME="$candidate"; break; fi
   done
 fi
 ADB="$ANDROID_HOME/platform-tools/adb"
@@ -155,9 +159,11 @@ if [ "$SKIP_BUILD" = false ]; then
 
   info "Building APK (--no-daemon required on macOS Sequoia)..."
   cd "$PROJECT_ROOT/android"
+  GRADLE_OPTS_EXTRA=()
+  [[ -n "${JAVA_HOME:-}" ]] && GRADLE_OPTS_EXTRA+=("-Porg.gradle.java.installations.paths=$JAVA_HOME")
   GRADLE_USER_HOME="$PROJECT_ROOT/.gradle-home" \
     ./gradlew assembleDebug --no-daemon --project-cache-dir=/tmp/gradle-project-cache \
-    --quiet
+    ${GRADLE_OPTS_EXTRA[@]+"${GRADLE_OPTS_EXTRA[@]}"} --quiet
   success "APK built → $APK"
 else
   warn "Build skipped (--skip-build)"

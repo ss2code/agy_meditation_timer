@@ -48,6 +48,9 @@ function _handleHash() {
         btn.classList.toggle('tab-bar__item--active', btn.dataset.view === viewName);
     });
 
+    // Scroll to top smoothly on tab switch
+    if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
+
     // Call view handler
     if (_onNavigate && _onNavigate[viewName]) {
         _onNavigate[viewName](params);

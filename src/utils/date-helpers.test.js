@@ -1,7 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
     computeStreak,
+    computeLongestStreak,
     getLast30DaysData,
+    getLast30DaysDetails,
+    getLast28DaysGrid,
+    computeSittingHabits,
     formatDuration,
     isSameDay,
     getSessionReferenceDate,
@@ -108,5 +112,36 @@ describe('getSessionReferenceDate', () => {
             duration: 1800,
         });
         expect(d.toISOString()).toBe('2026-04-09T10:00:00.000Z');
+    });
+});
+
+describe('practice rhythm helpers', () => {
+    it('computes longest streak across gaps', () => {
+        expect(computeLongestStreak([])).toBe(0);
+        const sessions = [sessionAt(10), sessionAt(9), sessionAt(8), sessionAt(7), sessionAt(2), sessionAt(1)];
+        expect(computeLongestStreak(sessions)).toBe(4);
+    });
+
+    it('returns a 28-day Sun-Sat grid with accurate counts and today marker', () => {
+        const grid = getLast28DaysGrid([sessionAt(0, 1800), sessionAt(0, 900)]);
+        expect(grid).toHaveLength(28);
+        const todayCell = grid.find((c) => c.isToday);
+        expect(todayCell).toBeDefined();
+        expect(todayCell.count).toBe(2);
+        expect(todayCell.totalSeconds).toBe(2700);
+    });
+
+    it('returns sit counts alongside daily minutes in getLast30DaysDetails', () => {
+        const details = getLast30DaysDetails([sessionAt(0, 1800), sessionAt(0, 900)], 30);
+        expect(details.counts[29]).toBe(2);
+        expect(details.data[29]).toBe(45);
+    });
+
+    it('computes usual sitting window, typical duration, and longest sit', () => {
+        expect(computeSittingHabits([])).toBeNull();
+        const habits = computeSittingHabits([sessionAt(0, 900), sessionAt(1, 1800), sessionAt(2, 2700)]);
+        expect(habits.windowLabel).toBe('Morning · 7–11 AM');
+        expect(habits.typicalDuration).toBe(1800);
+        expect(habits.longestDuration).toBe(2700);
     });
 });

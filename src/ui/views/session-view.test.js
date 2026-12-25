@@ -1,73 +1,105 @@
-import { describe, expect, it, vi } from 'vitest';
-import { mountSessionView, renderSessionView, shouldShowWatchEvidenceCharts } from './session-view.js';
-import { refreshSessionTelemetry } from '../../bio/telemetry-acquisition.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { MockAdapter } from '../../storage/mock-adapter.js';
+import { mountSessionView, renderSessionView } from './session-view.js';
+import { navigateTo } from '../router.js';
 
-vi.mock('../../bio/telemetry-acquisition.js', () => ({ refreshSessionTelemetry: vi.fn() }));
+vi.mock('../router.js', () => ({ navigateTo: vi.fn() }));
 
-describe('shouldShowWatchEvidenceCharts', () => {
-    it('returns true only for health connect sessions with HR samples', () => {
-        const session = { telemetrySource: 'health_connect' };
-        const telemetry = { hr: [{ timestamp: '2026-04-09T00:00:00.000Z', value: 72 }] };
-        expect(shouldShowWatchEvidenceCharts(session, telemetry)).toBe(true);
-    });
+class FakeEl {
+    constructor() {
+        this.innerHTML = '';
+        this.textContent = '';
+        this.value = '';
+        this.hidden = false;
+        this.dataset = {};
+        this.style = {};
+        this.listeners = {};
+    }
+    addEventListener(name, fn) { this.listeners[name] = fn; }
+    async trigger(name) { return this.listeners[name]?.(); }
+    focus() { this.focused = true; }
+}
 
-    it('returns false for mock telemetry sessions', () => {
-        const session = { telemetrySource: 'mock' };
-        const telemetry = { hr: [{ timestamp: '2026-04-09T00:00:00.000Z', value: 72 }] };
-        expect(shouldShowWatchEvidenceCharts(session, telemetry)).toBe(false);
-    });
+let container;
+let nodes;
+let storage;
 
-    it('returns false when HR samples are missing', () => {
-        const session = { telemetrySource: 'health_connect' };
-        expect(shouldShowWatchEvidenceCharts(session, { hr: [] })).toBe(false);
-        expect(shouldShowWatchEvidenceCharts(session, {})).toBe(false);
-    });
+beforeEach(() => {
+    vi.clearAllMocks();
+    storage = new MockAdapter(false);
+    container = new FakeEl();
+    nodes = Object.fromEntries([
+        '#sessionBackBtn', '#addNoteBtn', '#noteCard',
+        '#sessionNote', '#noteStatus', '#deleteSessionBtn', '#deleteConfirm',
+        '#deleteYesBtn', '#deleteNoBtn',
+    ].map((key) => [key, new FakeEl()]));
+    container.querySelector = (selector) => nodes[selector] || null;
+    vi.stubGlobal('document', { getElementById: () => container });
+    mountSessionView(storage);
 });
 
-describe('navigation during a manual watch refresh', () => {
-    async function setup() {
-        const nodes = Object.fromEntries(['#sessionBackBtn', '#reflectionForm', '#refreshHealthBtn', '#sessionNote', '#sessionFeeling'].map(key => [key, {
-            value: '', listeners: {}, addEventListener(name, handler) { this.listeners[name] = handler; },
-        }]));
-        const container = { dataset: {}, innerHTML: '', querySelector: selector => nodes[selector] || null };
-        const storage = { getSession: vi.fn(async id => ({ id, startTimestamp: '2026-10-07T08:00:00.000Z', duration: 600 })) };
-        vi.stubGlobal('document', { getElementById: () => container });
-        vi.stubGlobal('window', { location: { hash: '#session/a' }, Capacitor: { isNativePlatform: () => true } });
-        mountSessionView(storage);
-        await renderSessionView(['a']);
-        let complete;
-        refreshSessionTelemetry.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
-        const pending = nodes['#refreshHealthBtn'].listeners.click({ currentTarget: nodes['#refreshHealthBtn'] });
-        return { container, storage, nodes, pending, complete };
-    }
+describe('Session detail view', () => {
+    it('renders a clean session summary with gong milestones, optional note, and no Done/feeling/watch UI', async () => {
+        await storage.saveSession({
+            id: 'ses_1',
+            startTimestamp: '2026-12-25T07:00:00.000Z',
+            endTimestamp: '2026-12-25T07:45:00.000Z',
+            duration: 2700,
+            hasTelemetry: false,
+            insights: null,
+            type: 'meditation',
+            schemaVersion: 2,
+        });
 
-    it('keeps the newly opened session and its draft when an earlier refresh completes', async () => {
-        try {
-            const { container, storage, nodes, pending, complete } = await setup();
-            window.location.hash = '#session/b';
-            await renderSessionView(['b']);
-            nodes['#sessionNote'].value = 'Unsaved reflection for B';
-            complete(); await pending;
-            expect(container.dataset.sessionId).toBe('b');
-            expect(storage.getSession.mock.calls.map(([id]) => id)).toEqual(['a', 'b']);
-            expect(nodes['#sessionNote'].value).toBe('Unsaved reflection for B');
-        } finally { vi.unstubAllGlobals(); }
+        await renderSessionView(['ses_1']);
+        expect(container.innerHTML).toContain('45m');
+        expect(container.innerHTML).toContain('3 gong cycles — 15m · 30m · 45m');
+        expect(container.innerHTML).toContain('+ Add a note');
+        expect(container.innerHTML).not.toContain('sessionDoneBtn');
+        expect(container.innerHTML).not.toContain('Watch data');
+        expect(container.innerHTML).not.toContain('How did it feel');
     });
 
-    it('does not redraw a session after navigating back to history', async () => {
-        try {
-            const { storage, pending, complete } = await setup();
-            window.location.hash = '#history';
-            complete(); await pending;
-            expect(storage.getSession).toHaveBeenCalledTimes(1);
-        } finally { vi.unstubAllGlobals(); }
+    it('auto-saves an optional note on Back while preserving any legacy feeling field', async () => {
+        await storage.saveSession({
+            id: 'ses_legacy',
+            startTimestamp: '2026-12-25T07:00:00.000Z',
+            endTimestamp: '2026-12-25T07:30:00.000Z',
+            duration: 1800,
+            reflection: { feeling: 'calm', note: '' },
+            hasTelemetry: false,
+            insights: null,
+            type: 'meditation',
+            schemaVersion: 2,
+        });
+
+        await renderSessionView(['ses_legacy']);
+        nodes['#sessionNote'].value = 'Quiet sunrise sit';
+        await nodes['#sessionBackBtn'].trigger('click');
+
+        const updated = await storage.getSession('ses_legacy');
+        expect(updated.reflection).toEqual({ feeling: 'calm', note: 'Quiet sunrise sit' });
+        expect(navigateTo).toHaveBeenCalledWith('history');
     });
 
-    it('still redraws refreshed evidence when the session remains open', async () => {
-        try {
-            const { storage, pending, complete } = await setup();
-            complete(); await pending;
-            expect(storage.getSession).toHaveBeenCalledTimes(2);
-        } finally { vi.unstubAllGlobals(); }
+    it('deletes a session cleanly after confirmation and navigates back to history', async () => {
+        await storage.saveSession({
+            id: 'ses_del',
+            startTimestamp: '2026-12-25T08:00:00.000Z',
+            endTimestamp: '2026-12-25T08:15:00.000Z',
+            duration: 900,
+            hasTelemetry: false,
+            insights: null,
+            type: 'meditation',
+            schemaVersion: 2,
+        });
+
+        await renderSessionView(['ses_del']);
+        await nodes['#deleteSessionBtn'].trigger('click');
+        expect(nodes['#deleteConfirm'].hidden).toBe(false);
+
+        await nodes['#deleteYesBtn'].trigger('click');
+        expect(await storage.getSession('ses_del')).toBeNull();
+        expect(navigateTo).toHaveBeenCalledWith('history');
     });
 });

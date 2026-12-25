@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { MockAdapter } from './mock-adapter.js';
-import { analyzeSession } from '../bio/bio-math-engine.js';
 import * as backup from './session-backup.js';
 
 const stamp = '2026-10-01T08:00:00.000Z';
@@ -126,11 +125,27 @@ describe('session backup', () => {
         expect(exported.sessions[0].session.reflection).toEqual(incoming.sessions[0].session.reflection);
     });
 
-    it('round-trips the running analysis schema and sample provenance', async () => {
+    it('round-trips legacy analysis schema and sample provenance', async () => {
         const incoming = payload();
         Object.assign(incoming.sessions[0].telemetry, { source: 'health_connect', hrvMetric: 'rmssd', rr: [], readStatus: { hr: 'available' }, errors: {} });
         Object.assign(incoming.sessions[0].telemetry.hr[0], { sourceId: 'watch.vendor', sourceName: 'Watch', unit: 'bpm', platformId: 'record-1' });
-        incoming.sessions[0].session.insights = analyzeSession(incoming.sessions[0].telemetry, incoming.sessions[0].session);
+        incoming.sessions[0].session.insights = {
+            analysisVersion: 2,
+            telemetrySource: 'health_connect',
+            hrvMetric: 'rmssd',
+            avgHR: 64,
+            minHR: 64,
+            maxHR: 64,
+            avgHRV: null,
+            settleTime: null,
+            respirationRate: { average: null, minimum: null, source: 'insufficient_data', confidence: 'none' },
+            spo2: { average: null, minimum: null, torpidFlag: false, torpidPeriods: [] },
+            telemetryDiagnostics: {
+                sampleCounts: { hr: 1, hrv: 0, rr: 0, temp: 0, spo2: 0, resp: 0 },
+                readStatus: { hr: 'available' },
+                errors: {},
+            },
+        };
         const storage = new MockAdapter(false);
         await api('importSessionBackup')(storage, incoming);
         expect(await storage.getSession('ses_backup')).toEqual(incoming.sessions[0].session);
